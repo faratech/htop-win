@@ -543,18 +543,18 @@ fn handle_filter_keys(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Backspace => {
             app.input_backspace();
-            // Live filter - update both string and lowercase cache
+            // Live filter - update filter string and compiled matcher
             if let Some((buf, _)) = app.dialog.input_buffer() {
-                app.filter_string = buf.to_string();
-                app.filter_string_lower = app.filter_string.to_lowercase();
+                let buf = buf.to_string();
+                app.set_filter(buf);
             }
             app.needs_process_update = true;
         }
         KeyCode::Delete => {
             app.input_delete();
             if let Some((buf, _)) = app.dialog.input_buffer() {
-                app.filter_string = buf.to_string();
-                app.filter_string_lower = app.filter_string.to_lowercase();
+                let buf = buf.to_string();
+                app.set_filter(buf);
             }
             app.needs_process_update = true;
         }
@@ -579,16 +579,15 @@ fn handle_filter_keys(app: &mut App, key: KeyEvent) -> bool {
                 buffer.clear();
                 *cursor = 0;
             }
-            app.filter_string.clear();
-            app.filter_string_lower.clear();
+            app.clear_filter();
             app.needs_process_update = true;
         }
         KeyCode::Char(c) => {
             app.input_char(c);
-            // Live filter - update both string and lowercase cache
+            // Live filter - update filter string and compiled matcher
             if let Some((buf, _)) = app.dialog.input_buffer() {
-                app.filter_string = buf.to_string();
-                app.filter_string_lower = app.filter_string.to_lowercase();
+                let buf = buf.to_string();
+                app.set_filter(buf);
             }
             app.needs_process_update = true;
         }
@@ -1959,8 +1958,7 @@ mod tests {
         assert!(!handle_key_event(&mut app, press(KeyCode::Esc)));
         assert_eq!(app.search_string, "before");
 
-        app.filter_string = "old".to_string();
-        app.filter_string_lower = "old".to_string();
+        app.set_filter("old");
         app.start_filter();
         app.input_char('x');
         app.apply_filter();

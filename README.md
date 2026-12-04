@@ -180,7 +180,7 @@ Options:
   -s, --sort, --sort-key <COLUMN>
                             Sort by any of the 28 columns (pass `-s help` to list)
   -t, --tree                Start in tree view mode
-  -F, --filter <STRING>     Initial filter string
+  -F, --filter <PATTERN>    Initial filter pattern (supports regex, e.g. `rustc|cargo`)
   -H, --highlight-changes <SECS>
       --highlight <SECS>    Highlight new processes for N seconds
   -n, --max-iterations <N>

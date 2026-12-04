@@ -170,7 +170,7 @@ fn print_help() {
     println!("  -M, --no-mouse               Disable mouse support");
     println!("  -C, --no-color               Use monochrome mode");
     println!("  -p, --pid <PID,...>          Show only specific PIDs (comma-separated)");
-    println!("  -F, --filter <FILTER>        Initial filter string");
+    println!("  -F, --filter <FILTER>        Initial filter pattern (supports regex)");
     println!("  -n, --max-iterations <N>     Exit after N updates (alias: --iterations)");
     println!("      --no-meters              Hide header meters");
     println!("      --benchmark[=<N>]        Run N iterations (default 20) and print timing stats");
@@ -784,8 +784,7 @@ fn run_tui_inner(
 
     // Apply filter from CLI
     if let Some(ref filter) = args.filter {
-        app.filter_string = filter.clone();
-        app.filter_string_lower = filter.to_lowercase();
+        app.set_filter(filter.clone());
     }
 
     // Apply PID filter from CLI (convert Vec to HashSet for O(1) lookup)

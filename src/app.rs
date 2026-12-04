@@ -1000,6 +1000,8 @@ pub struct App {
     pub filter_string: String,
     /// Cached lowercase filter string (updated when filter_string changes)
     pub filter_string_lower: String,
+    /// Compiled filter matcher (regex with literal fast-path and fallback)
+    filter_pattern: crate::filter::FilterPattern,
     /// User filter (show only this user's processes)
     pub user_filter: Option<String>,
     /// Open the authoritative user picker after the collector finishes its
@@ -1231,6 +1233,7 @@ impl App {
             pending_search_selection: false,
             filter_string: String::new(),
             filter_string_lower: String::new(),
+            filter_pattern: crate::filter::FilterPattern::default(),
             user_filter: None,
             pending_user_select: false,
             pid_filter: None,
@@ -2105,16 +2108,9 @@ impl App {
     pub fn update_displayed_processes(&mut self) {
         self.refresh_adapter_collection_flags();
 
-        // Use cached lowercase filter string
-        let has_filter = !self.filter_string_lower.is_empty();
+        // Use compiled filter pattern
+        let has_filter = !self.filter_pattern.is_empty();
         let has_search = !self.search_string_lower.is_empty();
-
-        // Pre-format PID filter check to avoid per-process allocation
-        let filter_as_pid: Option<u32> = if has_filter {
-            self.filter_string_lower.parse().ok()
-        } else {
-            None
-        };
 
         let show_kernel = self.config.show_kernel_threads;
         let show_user = self.config.show_user_threads;
@@ -2201,12 +2197,8 @@ impl App {
                     {
                         return false;
                     }
-                    // Text filter - use pre-computed lowercase strings
-                    !has_filter
-                        || p.name_lower.contains(&self.filter_string_lower)
-                        || p.command_lower.contains(&self.filter_string_lower)
-                        || filter_as_pid.is_some_and(|n| p.pid == n)
-                        || p.user_lower.contains(&self.filter_string_lower)
+                    // Text/regex filter
+                    !has_filter || self.filter_pattern.matches_process(p)
                 })
                 .map(|(index, p)| sort_entry(index, p)),
         );
@@ -2866,11 +2858,26 @@ impl App {
         self.needs_process_update = true;
     }
 
+    /// Set the active process filter string and compile its matcher.
+    pub fn set_filter(&mut self, filter: impl Into<String>) {
+        let pattern = crate::filter::FilterPattern::new(filter);
+        self.filter_string = pattern.as_str().to_string();
+        self.filter_string_lower = pattern.as_lower().to_string();
+        self.filter_pattern = pattern;
+    }
+
+    /// Clear the active process filter.
+    pub fn clear_filter(&mut self) {
+        self.filter_string.clear();
+        self.filter_string_lower.clear();
+        self.filter_pattern.clear();
+    }
+
     /// Apply filter from dialog input buffer
     pub fn apply_filter(&mut self) {
         if let DialogState::Filter { ref buffer, .. } = self.dialog {
-            self.filter_string = buffer.clone();
-            self.filter_string_lower = self.filter_string.to_lowercase();
+            let buf = buffer.clone();
+            self.set_filter(buf);
             self.needs_process_update = true;
         }
     }
@@ -3570,8 +3577,7 @@ impl App {
                 original_selection,
                 ..
             } => {
-                self.filter_string = original;
-                self.filter_string_lower = self.filter_string.to_lowercase();
+                self.set_filter(original);
                 restore_selection = original_selection;
                 self.update_displayed_processes();
                 self.needs_process_update = false;
@@ -4053,7 +4059,7 @@ mod tests {
                 let expected = vec![app.processes[0].identity(), app.processes[1].identity()];
                 app.tagged_pids.extend(expected.iter().copied());
                 // Only untagged B is displayed; tags retain canonical names.
-                app.filter_string_lower = "p3".into();
+                app.set_filter("p3");
                 app.canonical_enrichment = app.canonical_enrichment_requirements();
                 app.update_displayed_processes();
                 crate::input::handle_key_event(
@@ -4756,10 +4762,34 @@ mod tests {
     }
 
     #[test]
+    fn regex_filter_matches_multiple_processes() {
+        let mut app = App::new(Config::default());
+        let mut rustc = process(10, 0);
+        rustc.name = Arc::from("rustc.exe");
+        rustc.name_lower = Arc::from("rustc.exe");
+        let mut cargo = process(20, 0);
+        cargo.name = Arc::from("cargo.exe");
+        cargo.name_lower = Arc::from("cargo.exe");
+        let mut chrome = process(30, 0);
+        chrome.name = Arc::from("chrome.exe");
+        chrome.name_lower = Arc::from("chrome.exe");
+
+        app.processes = vec![rustc, cargo, chrome];
+        app.set_filter("rustc|cargo");
+        app.canonical_enrichment = app.canonical_enrichment_requirements();
+        app.update_displayed_processes();
+
+        let pids: Vec<u32> = app
+            .displayed_processes()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(pids, vec![10, 20]);
+    }
+
+    #[test]
     fn text_filter_requests_only_its_canonical_dependencies() {
         let mut app = App::new(Config::default());
-        app.filter_string = "alice".to_string();
-        app.filter_string_lower = "alice".to_string();
+        app.set_filter("alice");
 
         let requirements = app.canonical_enrichment_requirements();
         assert!(requirements.user);
