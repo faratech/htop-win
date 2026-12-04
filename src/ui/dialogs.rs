@@ -178,31 +178,47 @@ fn render_list_dialog(
     let scroll_height = inner_height.saturating_sub(pinned);
     let scrollable_len = total.saturating_sub(pinned);
 
-    // Derive the offset that keeps `selected` visible. Anchored so the selection
-    // sits at the bottom of the region once scrolled past the first page; this is
-    // a pure function of selection + sizes, so no offset needs to be stored.
+    // Keep the existing scroll offset stable while `selected` stays inside the
+    // visible viewport, clamping minimally only when `selected` moves out of
+    // range (prevents double-click mis-targeting and upward scroll jumps).
     let sel_in_scroll = selected
         .saturating_sub(header_rows)
         .min(scrollable_len.saturating_sub(1));
     let max_offset = scrollable_len.saturating_sub(scroll_height);
-    let offset = if scroll_height == 0 || sel_in_scroll < scroll_height {
+    let offset = if scroll_height == 0 || scrollable_len <= scroll_height {
         0
     } else {
-        (sel_in_scroll - scroll_height + 1).min(max_offset)
+        let mut off = app.dialog_list_offset.min(max_offset);
+        if sel_in_scroll < off {
+            off = sel_in_scroll;
+        } else if sel_in_scroll >= off + scroll_height {
+            off = (sel_in_scroll - scroll_height + 1).min(max_offset);
+        }
+        off
     };
 
     let footer_start = total.saturating_sub(footer_rows);
     let scroll_start = header_rows + offset;
     let scroll_end = scroll_start + scroll_height;
+    let selected_row_style = item_style(true, &app.theme);
 
     // Collect the visible items in order: header, scrolled middle, footer.
+    // Apply `selected_row_style` at the ListItem level so selection highlights
+    // span the full dialog inner width.
     let visible: Vec<ListItem> = items
         .into_iter()
         .enumerate()
         .filter_map(|(i, item)| {
             let keep =
                 i < header_rows || i >= footer_start || (i >= scroll_start && i < scroll_end);
-            keep.then_some(item)
+            if !keep {
+                return None;
+            }
+            if i == selected && i >= header_rows && i < footer_start {
+                Some(item.style(selected_row_style))
+            } else {
+                Some(item)
+            }
         })
         .collect();
 

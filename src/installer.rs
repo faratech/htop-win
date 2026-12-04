@@ -1228,7 +1228,7 @@ fn native_http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::
         // 6c. Pre-allocate from Content-Length when available, and fail fast if oversized.
         let mut content_length: u32 = 0;
         let mut cl_len = std::mem::size_of::<u32>() as u32;
-        let initial_cap = if WinHttpQueryHeaders(
+        let expected_len: Option<usize> = if WinHttpQueryHeaders(
             request,
             WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
@@ -1245,13 +1245,13 @@ fn native_http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::
                 )
                 .into());
             }
-            cl
+            Some(cl)
         } else {
-            0
+            None
         };
 
         // 7. Read Data
-        let mut body = Vec::with_capacity(initial_cap);
+        let mut body = Vec::with_capacity(expected_len.unwrap_or(0));
         let mut buffer = vec![0u8; 8192];
         let mut bytes_read = 0;
 
@@ -1290,6 +1290,17 @@ fn native_http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::
                 return Err(format!("HTTP response exceeded limit ({max_bytes} bytes)").into());
             }
             body.extend_from_slice(&buffer[..read_now as usize]);
+        }
+
+        if let Some(expected) = expected_len
+            && body.len() != expected
+        {
+            return Err(format!(
+                "HTTP response truncated: received {} of {} bytes",
+                body.len(),
+                expected
+            )
+            .into());
         }
 
         Ok(body)

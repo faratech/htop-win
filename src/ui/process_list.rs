@@ -146,6 +146,7 @@ fn push_time_colored(
 fn push_bytes_colored(
     out: &mut Vec<Span<'_>>,
     bytes: u64,
+    pad_width: usize,
     theme: &Theme,
     is_selected: bool,
     highlight_large_numbers: bool,
@@ -154,7 +155,9 @@ fn push_bytes_colored(
     const MB: u64 = KB * 1024;
     const GB: u64 = MB * 1024;
     const TB: u64 = GB * 1024;
+    const SPACES: &str = "                ";
 
+    let start_len = out.len();
     let base_color = if is_selected {
         theme.selection_fg
     } else {
@@ -174,6 +177,10 @@ fn push_bytes_colored(
         } else {
             pfmt!("{}B", bytes)
         };
+        let len = text.len();
+        if len < pad_width {
+            out.push(Span::raw(&SPACES[..(pad_width - len).min(SPACES.len())]));
+        }
         out.push(Span::styled(text, Style::default().fg(base_color)));
         return;
     }
@@ -237,6 +244,15 @@ fn push_bytes_colored(
             Style::default().fg(base_color),
         ));
     }
+
+    // Right-align to `pad_width` so non-zero values align with `{:>N}` zero values.
+    let total_len: usize = out[start_len..].iter().map(|s| s.content.len()).sum();
+    if total_len < pad_width {
+        out.insert(
+            start_len,
+            Span::raw(&SPACES[..(pad_width - total_len).min(SPACES.len())]),
+        );
+    }
 }
 
 /// Check if path starts with a common Windows system path prefix
@@ -257,11 +273,11 @@ fn get_shadow_prefix_len(path: &str) -> usize {
     ];
 
     let path_bytes = path.as_bytes();
+    let offset = usize::from(path_bytes.first() == Some(&b'"'));
+    let slice = &path_bytes[offset..];
     for prefix in SHADOW_PREFIXES {
-        if path_bytes.len() >= prefix.len()
-            && path_bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
-            return prefix.len();
+        if slice.len() >= prefix.len() && slice[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return offset + prefix.len();
         }
     }
     0
@@ -342,14 +358,36 @@ pub fn adaptive_column_widths(columns: &[SortColumn], area_width: u16) -> Vec<Co
         .filter(|(_, col)| !matches!(col, SortColumn::Command))
         .map(|(w, _)| *w)
         .sum();
-    let mut leftover = budget.saturating_sub(assigned_fixed);
-    for (w, col) in scaled.iter_mut().zip(columns.iter()) {
-        if leftover == 0 {
-            break;
+    if assigned_fixed > budget {
+        // On very narrow terminals, MIN_COL_WIDTH * fixed_cols can exceed budget;
+        // trim fixed columns down toward 1 so Command / trailing columns never collapse to 0.
+        let mut excess = assigned_fixed - budget;
+        while excess > 0 {
+            let mut trimmed_any = false;
+            for (w, col) in scaled.iter_mut().zip(columns.iter()).rev() {
+                if excess == 0 {
+                    break;
+                }
+                if !matches!(col, SortColumn::Command) && *w > 1 {
+                    *w -= 1;
+                    excess -= 1;
+                    trimmed_any = true;
+                }
+            }
+            if !trimmed_any {
+                break;
+            }
         }
-        if !matches!(col, SortColumn::Command) {
-            *w += 1;
-            leftover -= 1;
+    } else {
+        let mut leftover = budget - assigned_fixed;
+        for (w, col) in scaled.iter_mut().zip(columns.iter()) {
+            if leftover == 0 {
+                break;
+            }
+            if !matches!(col, SortColumn::Command) {
+                *w += 1;
+                leftover -= 1;
+            }
         }
     }
 
@@ -413,12 +451,14 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
     let mut segs = ROW_SEGS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     segs.clear();
 
-    // Header with sort indicator: highlight active sort column (htop PANEL_HEADER_FOCUS).
+    // Header with sort indicator: highlight active sort column across its full
+    // column width (htop PANEL_HEADER_FOCUS).
     let active_header_style = Style::default()
         .fg(theme.header_key_fg)
         .bg(theme.header_key_bg)
         .add_modifier(Modifier::BOLD);
-    for col in visible_columns {
+    let mut active_col = None;
+    for (col_idx, col) in visible_columns.iter().enumerate() {
         let is_sorted = *col == app.sort_column;
         let indicator = if is_sorted {
             if app.sort_ascending { "▲" } else { "▼" }
@@ -426,6 +466,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
             ""
         };
         if is_sorted {
+            active_col = Some((col_idx, active_header_style));
             spans.push(Span::styled(col.name(), active_header_style));
             spans.push(Span::styled(indicator, active_header_style));
         } else {
@@ -439,6 +480,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         area,
         area.y,
         header_style,
+        active_col,
         &widths,
         &spans,
         &cell_ends,
@@ -473,10 +515,11 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         // prefix; the collapsed/expanded marker rides as a second static
         // span instead of a format!-allocated "[+]/[-]" suffix).
         let tree_prefix: &str = if app.tree_view { &row.tree_prefix } else { "" };
-        // Static collapse marker for parents in tree view (same tree color
-        // as the prefix, so rendering is identical to one merged span).
-        let tree_marker: &str = if app.tree_view && row.has_children {
-            if row.is_collapsed { "[+]" } else { "[-]" }
+        // Static collapse marker for collapsed parents in tree view (Linux htop
+        // omits any marker on expanded nodes and shows a spaced marker only when
+        // collapsed).
+        let tree_marker: &str = if app.tree_view && row.has_children && row.is_collapsed {
+            "[+] "
         } else {
             ""
         };
@@ -491,6 +534,22 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         let push_cell = |col: &SortColumn, out: &mut Vec<Span<'a>>| {
             // Command column uses multi-span for colored indicators (htop style)
             if *col == SortColumn::Command {
+                // Emit tree prefix BEFORE per-row badges (`●`, `🛡️`, `[x86]`) so
+                // vertical `│` connectors stay aligned across all rows.
+                if !tree_prefix.is_empty() || !tree_marker.is_empty() {
+                    let tree_style = Style::default().fg(if is_selected {
+                        theme.selection_fg
+                    } else {
+                        theme.process_tree
+                    });
+                    if !tree_prefix.is_empty() {
+                        out.push(Span::styled(tree_prefix, tree_style));
+                    }
+                    if !tree_marker.is_empty() {
+                        out.push(Span::styled(tree_marker, tree_style));
+                    }
+                }
+
                 // Tagged indicator - yellow dot prefix for visibility (static str)
                 if is_tagged {
                     out.push(Span::styled(
@@ -537,21 +596,6 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     ));
                 }
 
-                // Tree prefix with tree color (both parts borrowed)
-                if !tree_prefix.is_empty() || !tree_marker.is_empty() {
-                    let tree_style = Style::default().fg(if is_selected {
-                        theme.selection_fg
-                    } else {
-                        theme.process_tree
-                    });
-                    if !tree_prefix.is_empty() {
-                        out.push(Span::styled(tree_prefix, tree_style));
-                    }
-                    if !tree_marker.is_empty() {
-                        out.push(Span::styled(tree_marker, tree_style));
-                    }
-                }
-
                 // htop style command coloring:
                 // 1. Shadow common system path prefixes (grey) - like htop's shadowDistPathPrefix
                 // 2. If highlight_basename: path in PROCESS (white), basename in PROCESS_BASENAME (bold cyan)
@@ -573,8 +617,9 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     .map(|i| i + 1)
                     .unwrap_or(0);
                 let scroll_byte = if app.command_scroll > 0 {
+                    use unicode_segmentation::UnicodeSegmentation;
                     display_command
-                        .char_indices()
+                        .grapheme_indices(true)
                         .nth(app.command_scroll)
                         .map(|(byte_idx, _)| byte_idx)
                         .unwrap_or(display_command.len())
@@ -670,9 +715,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                         theme.user_color
                     };
                     let mut padded = pooled_string();
-                    let truncated = truncate_str(&proc.user, 10);
-                    padded.push_str(&truncated);
-                    let w = unicode_width::UnicodeWidthStr::width(&*truncated);
+                    let w = push_truncated_graphemes(&mut padded, &proc.user, 10);
                     if w < 10 {
                         padded.extend(std::iter::repeat_n(' ', 10 - w));
                     }
@@ -721,6 +764,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         proc.virtual_mem,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -732,6 +776,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         proc.resident_mem,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -743,6 +788,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         proc.shared_mem,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -877,6 +923,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         bytes,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -901,6 +948,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         bytes,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -925,6 +973,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         bytes,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -957,6 +1006,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         proc.gpu_memory,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -989,6 +1039,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     push_bytes_colored(
                         out,
                         proc.npu_memory,
+                        col.width().saturating_sub(1) as usize,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -1069,7 +1120,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         };
 
         paint_table_row(
-            frame, area, y, row_style, &widths, &spans, &cell_ends, &mut segs,
+            frame, area, y, row_style, None, &widths, &spans, &cell_ends, &mut segs,
         );
         recycle_spans(&mut spans);
         cell_ends.clear();
@@ -1114,6 +1165,7 @@ fn paint_table_row<'a>(
     area: Rect,
     y: u16,
     style: Style,
+    active_col: Option<(usize, Style)>,
     widths: &[u16],
     spans: &'a [Span<'a>],
     cell_ends: &[usize],
@@ -1122,11 +1174,15 @@ fn paint_table_row<'a>(
     let mut row_segs: Vec<RowSeg<'a>> = recycle_vec(std::mem::take(segs));
     let mut x = area.x;
     let mut start = 0;
-    for (&end, &width) in cell_ends.iter().zip(widths) {
+    for (col_idx, (&end, &width)) in cell_ends.iter().zip(widths).enumerate() {
+        let seg_style = match active_col {
+            Some((idx, s)) if idx == col_idx => s,
+            _ => Style::default(),
+        };
         row_segs.push(RowSeg {
             x,
             width,
-            style: Style::default(),
+            style: seg_style,
             line_style: Style::default(),
             spans: &spans[start..end],
         });
@@ -1145,30 +1201,33 @@ fn paint_table_row<'a>(
     *segs = recycle_vec(row_segs);
 }
 
-/// Truncate string to max display width, using Cow to avoid allocation when no truncation needed
+/// Write `s` truncated by grapheme clusters to `max_len` display columns
+/// directly into `out` (zero extra heap allocation), returning the written width.
 #[inline]
-fn truncate_str(s: &str, max_len: usize) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
+fn push_truncated_graphemes(out: &mut String, s: &str, max_len: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 
     let width = s.width();
     if width <= max_len {
-        Cow::Borrowed(s)
-    } else {
-        // Safely truncate by characters, not bytes
-        let mut result = String::with_capacity(max_len + 3); // +3 for ellipsis
-        let mut current_width = 0;
-        for c in s.chars() {
-            let char_width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
-            if current_width + char_width >= max_len {
-                result.push('…');
-                break;
-            }
-            result.push(c);
-            current_width += char_width;
-        }
-        Cow::Owned(result)
+        out.push_str(s);
+        return width;
     }
+    if max_len == 0 {
+        return 0;
+    }
+    let mut current_width = 0;
+    for g in s.graphemes(true) {
+        let gw = g.width();
+        if current_width + gw >= max_len {
+            out.push('…');
+            current_width += 1;
+            break;
+        }
+        out.push_str(g);
+        current_width += gw;
+    }
+    current_width
 }
 
 /// Format a Unix timestamp as elapsed time or time of day
@@ -1353,5 +1412,51 @@ mod tests {
         let spans = format_time_colored(d(432_000), &theme, true, true);
         assert_eq!(spans.len(), 1);
         assert_eq!(joined_spans(&spans), "  5d 00h");
+    }
+
+    #[test]
+    fn shadow_prefix_handles_quoted_windows_paths() {
+        assert_eq!(
+            get_shadow_prefix_len(r"C:\Program Files\App\app.exe"),
+            r"C:\Program Files\".len()
+        );
+        assert_eq!(
+            get_shadow_prefix_len(r#""C:\Program Files\App\app.exe" --flag"#),
+            r#""C:\Program Files\"#.len()
+        );
+        assert_eq!(
+            get_shadow_prefix_len(r#""C:\Program Files (x86)\App\app.exe""#),
+            r#""C:\Program Files (x86)\"#.len()
+        );
+    }
+
+    #[test]
+    fn narrow_terminal_adaptive_column_widths_preserves_command() {
+        let cols = [
+            SortColumn::Pid,
+            SortColumn::User,
+            SortColumn::Priority,
+            SortColumn::PriorityClass,
+            SortColumn::Threads,
+            SortColumn::Virt,
+            SortColumn::Res,
+            SortColumn::Shr,
+            SortColumn::Status,
+            SortColumn::Cpu,
+            SortColumn::Mem,
+            SortColumn::Time,
+            SortColumn::Command,
+        ];
+        let constraints = adaptive_column_widths(&cols, 50);
+        let rects = crate::terminal::Layout::default()
+            .direction(crate::terminal::Direction::Horizontal)
+            .spacing(COLUMN_SPACING)
+            .constraints(constraints)
+            .split(Rect::new(0, 0, 50, 1));
+        assert!(
+            rects.last().unwrap().width >= 12,
+            "Command column must retain readable width on narrow terminals, got {:?}",
+            rects.last()
+        );
     }
 }

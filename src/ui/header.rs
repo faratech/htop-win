@@ -453,13 +453,15 @@ fn draw_meter_column(
         let row = length_row_rect(area, row_idx, total_rows);
         let cpu_idx = row_idx * col_count + col_idx;
         if cpu_idx < cpu_count {
-            app.ui_bounds.add_region(UIRegion {
-                element: UIElement::CpuMeter(Some(cpu_idx)),
-                x: row.x,
-                y: row.y,
-                width: row.width,
-                height: row.height,
-            });
+            if !row.is_empty() {
+                app.ui_bounds.add_region(UIRegion {
+                    element: UIElement::CpuMeter(Some(cpu_idx)),
+                    x: row.x,
+                    y: row.y,
+                    width: row.width,
+                    height: row.height.min(1),
+                });
+            }
             draw_cpu_bar(
                 slots,
                 app,
@@ -616,8 +618,9 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
         MeterMode::Graph => {
             // Graph mode: sparkline using history
             let history = app.cpu_history.get(cpu_idx);
-            let graph_width =
-                (area.width.saturating_sub(10) as usize).min(max_bar_width(area.width as usize)); // label + percent
+            let label_len: u16 = if display_idx >= 100 { 4 } else { 3 };
+            let graph_width = (area.width.saturating_sub(label_len + 8) as usize)
+                .min(max_bar_width(area.width as usize)); // label + "100.0%]" + 1-col gap
 
             let graph: Span<'static> = match history {
                 Some(hist) => Span::raw(sparkline_text(hist, graph_width)),
@@ -643,8 +646,9 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
         MeterMode::Bar | MeterMode::Hidden => {
             // Bar mode (default): multi-segment bar with user/system breakdown (htop style)
             // htop uses: nice(blue) + user(green) + system(red) + iowait(gray)
-            let bar_width =
-                (area.width.saturating_sub(11) as usize).min(max_bar_width(area.width as usize));
+            let label_len: u16 = if display_idx >= 100 { 4 } else { 3 };
+            let bar_width = (area.width.saturating_sub(label_len + 8) as usize)
+                .min(max_bar_width(area.width as usize));
             let label = Span::styled(pooled_fmt(format_args!("{:>2}[", display_idx)), label_style);
             let percent = Span::styled(
                 tenths_text(usage_clamped, 5, "%]"),
@@ -860,14 +864,15 @@ fn draw_memory_bar(slots: &mut Slots, app: &App, area: Rect) {
                 0.0
             };
 
-            // Calculate widths ensuring they don't exceed bar_width
-            let used_width = ((used_pct * bar_width as f32 / 100.0) as usize).min(bar_width);
-            let shared_width = ((shared_pct * bar_width as f32 / 100.0) as usize)
-                .min(bar_width.saturating_sub(used_width));
-            let buffers_width = ((buffers_pct * bar_width as f32 / 100.0) as usize)
-                .min(bar_width.saturating_sub(used_width + shared_width));
-            let cached_width = ((cached_pct * bar_width as f32 / 100.0) as usize)
-                .min(bar_width.saturating_sub(used_width + shared_width + buffers_width));
+            // Calculate widths ensuring they don't exceed bar_width (rounded like CPU bars)
+            let bw = bar_width as f32;
+            let used_width = ((used_pct * bw / 100.0).round() as usize).min(bar_width);
+            let rem = bar_width.saturating_sub(used_width);
+            let shared_width = ((shared_pct * bw / 100.0).round() as usize).min(rem);
+            let rem = rem.saturating_sub(shared_width);
+            let buffers_width = ((buffers_pct * bw / 100.0).round() as usize).min(rem);
+            let rem = rem.saturating_sub(buffers_width);
+            let cached_width = ((cached_pct * bw / 100.0).round() as usize).min(rem);
             let empty_width =
                 bar_width.saturating_sub(used_width + shared_width + buffers_width + cached_width);
             mem_info.push(']');
@@ -965,7 +970,8 @@ fn draw_swap_bar(slots: &mut Slots, app: &App, area: Rect) {
             let info_len = swap_info_len + 1; // +1 for the closing bracket
             let bar_width = (area.width.saturating_sub(4 + info_len as u16) as usize)
                 .min(max_bar_width(area.width as usize)); // 4 for "Swp["
-            let filled = ((usage as usize) * bar_width / 100).min(bar_width);
+            let filled = ((usage.clamp(0.0, 100.0) * bar_width as f32 / 100.0).round() as usize)
+                .min(bar_width);
             let empty = bar_width - filled;
 
             // Use theme color for swap bar (htop uses red for swap)
@@ -1064,7 +1070,8 @@ fn draw_adapter_bar(
             let info_len = info.len() + 1; // +1 for the closing bracket
             let bar_width = (area.width.saturating_sub(4 + info_len as u16) as usize)
                 .min(max_bar_width(area.width as usize)); // 4 for "GPU["
-            let filled = ((usage as usize) * bar_width / 100).min(bar_width);
+            let filled = ((usage.clamp(0.0, 100.0) * bar_width as f32 / 100.0).round() as usize)
+                .min(bar_width);
             let empty = bar_width - filled;
             info.push(']');
 
@@ -1145,10 +1152,8 @@ fn draw_tasks_info(slots: &mut Slots, app: &App, area: Rect) {
         .fg(theme.meter_value)
         .add_modifier(Modifier::BOLD);
 
-    // Windows' native process list does not expose htop-style running/sleeping
-    // process state, so do not fabricate a "K running" value.
-    // Thread total is already summed once per refresh in SystemMetrics; reuse it
-    // instead of re-summing every process on every frame.
+    // Thread total and running task count are computed once per refresh in
+    // SystemMetrics from inline SYSTEM_THREAD_INFORMATION.
     slots.line(
         area,
         [
@@ -1167,7 +1172,13 @@ fn draw_tasks_info(slots: &mut Slots, app: &App, area: Rect) {
                 pooled_fmt(format_args!("{}", metrics.threads_total)),
                 value_style,
             ),
-            Span::styled(" thr", Style::default().fg(theme.text)),
+            Span::styled(" thr; ", Style::default().fg(theme.text)),
+            Span::styled(
+                pooled_fmt(format_args!("{} running", metrics.tasks_running)),
+                Style::default()
+                    .fg(theme.tasks_running)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ],
     );
 }

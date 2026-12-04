@@ -120,7 +120,13 @@ fn compute_label_width(
         .sum();
     let slots = function_keys.len() as u16;
 
-    for candidate in (0..=6u16).rev() {
+    let max_label = function_keys
+        .iter()
+        .map(|(_, _, l)| unicode_width::UnicodeWidthStr::width(*l) as u16)
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    for candidate in (0..=max_label).rev() {
         // Each slot consumes `key_chars + candidate + 1 gap` (or
         // `1 + candidate + 1 gap` for empty slots).
         let needed = key_chars_total + slots * (candidate + 1);
@@ -184,10 +190,10 @@ fn get_function_keys_with_num(app: &App) -> &'static [(Option<u8>, &'static str,
             (None, "", ""),
         ],
         DialogState::Kill { .. } => &[
-            (None, "Enter", "Terminate"),
+            (None, "Enter", "Kill"),
+            (None, "S", "Suspend"),
+            (None, "R", "Resume"),
             (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
             (None, "", ""),
             (None, "", ""),
             (None, "", ""),
@@ -303,7 +309,19 @@ fn get_function_keys_with_num(app: &App) -> &'static [(Option<u8>, &'static str,
             (None, "", ""),
             (None, "", ""),
         ],
-        DialogState::None | DialogState::Setup { .. } => &[
+        DialogState::Setup { .. } => &[
+            (None, "Enter", "Toggle"),
+            (None, "←/→", "Adjust"),
+            (Some(2), "F2", "Done"),
+            (None, "Esc", "Done"),
+            (None, "", ""),
+            (None, "", ""),
+            (None, "", ""),
+            (None, "", ""),
+            (None, "", ""),
+            (None, "", ""),
+        ],
+        DialogState::None => &[
             (Some(1), "F1", "Help"),
             (Some(2), "F2", "Setup"),
             (Some(3), "F3", "Search"),

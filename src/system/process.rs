@@ -769,8 +769,8 @@ fn rows_needing_query(
 
 /// The cheap half of [`enrich_processes_at`]: apply cached facts to `rows`
 /// (indices into `processes`) and report whether any of them still needs a
-/// Windows query. Lets the UI draw with what the cache knows and run the
-/// queries after the frame is out.
+/// Windows query — all under a single `CACHE.with_read` lock with zero
+/// intermediate `Vec` allocations.
 #[cfg(windows)]
 pub fn apply_cached_metadata(
     processes: &mut [ProcessInfo],
@@ -779,25 +779,51 @@ pub fn apply_cached_metadata(
 ) -> bool {
     let now = std::time::Instant::now();
     super::cache::CACHE.with_read(|cache| {
+        let mut any_needs_query = false;
         for &index in rows {
             if let Some(process) = processes.get_mut(index) {
                 hydrate_one(cache, process, now);
+                if !any_needs_query && process.pid != 0 && process.pid != 4 {
+                    let entry = cache
+                        .get(&process.pid)
+                        .filter(|entry| entry.create_time == process.create_time_100ns);
+                    if QueryNeeds::of(entry, requirements, now).any() {
+                        any_needs_query = true;
+                    }
+                }
             }
         }
-    });
-    !rows_needing_query(processes, rows.iter().copied(), requirements).is_empty()
+        any_needs_query
+    })
 }
 
 /// [`enrich_processes_for`] over `rows` (indices into `processes`): apply
-/// cached facts and query what the cache lacks in a single batched pass.
+/// cached facts and collect indices needing a Windows query under a single
+/// `CACHE.with_read` pass, then run one batched query pass if needed.
 #[cfg(windows)]
 pub fn enrich_processes_at(
     processes: &mut [ProcessInfo],
     rows: &[usize],
     requirements: ProcessEnrichmentRequirements,
 ) {
-    apply_cached_metadata(processes, rows, requirements);
-    let needing = rows_needing_query(processes, rows.iter().copied(), requirements);
+    let now = std::time::Instant::now();
+    let needing: Vec<usize> = super::cache::CACHE.with_read(|cache| {
+        let mut out = Vec::new();
+        for &index in rows {
+            if let Some(process) = processes.get_mut(index) {
+                hydrate_one(cache, process, now);
+                if process.pid != 0 && process.pid != 4 {
+                    let entry = cache
+                        .get(&process.pid)
+                        .filter(|entry| entry.create_time == process.create_time_100ns);
+                    if QueryNeeds::of(entry, requirements, now).any() {
+                        out.push(index);
+                    }
+                }
+            }
+        }
+        out
+    });
     if !needing.is_empty() {
         query_process_metadata_indices(processes, &needing, requirements);
     }
@@ -933,7 +959,7 @@ fn query_process_metadata_indices(
             let need_handle = facts.needs.any();
 
             let handle = if need_handle {
-                open_verified_process(identity, PROCESS_QUERY_LIMITED_INFORMATION).ok()
+                open_verified_process_query(identity)
             } else {
                 None
             };
@@ -1320,8 +1346,9 @@ fn hydrate_one(
         process.arch = arch;
     }
     if let (Some(mode), Some(updated)) = (entry.efficiency_mode, entry.efficiency_updated)
-        && now.saturating_duration_since(updated).as_millis()
-            < super::cache::config::EFFICIENCY_TTL_MS
+        && (!efficiency_read_supported()
+            || now.saturating_duration_since(updated).as_millis()
+                < super::cache::config::EFFICIENCY_TTL_MS)
     {
         process.efficiency_mode = mode;
     }
@@ -1532,7 +1559,7 @@ impl ProcessInfo {
         // cloning the entire cache map (`snapshot()`) just to look up one entry.
         // from_raw runs once per *new* process, so the old full-map clone was
         // O(processes^2) string-cloning on boot / mass-spawn.
-        let (is_elevated, arch, cached_exe_path, efficiency_mode, user) =
+        let (is_elevated, arch, cached_exe_path, cached_command_line, efficiency_mode, user) =
             CACHE.with_read(|cache| {
                 let cached_entry = cache
                     .get(&pid)
@@ -1549,13 +1576,15 @@ impl ProcessInfo {
                 let cached_exe_path = cached_entry
                     .and_then(|e| e.exe_path.clone())
                     .unwrap_or_default();
+                let cached_command_line = cached_entry.and_then(|e| e.command_line.clone());
 
                 let efficiency_mode = cached_entry
                     .and_then(|e| {
                         if let (Some(mode), Some(updated)) =
                             (e.efficiency_mode, e.efficiency_updated)
-                            && now.saturating_duration_since(updated).as_millis()
-                                < config::EFFICIENCY_TTL_MS
+                            && (!efficiency_read_supported()
+                                || now.saturating_duration_since(updated).as_millis()
+                                    < config::EFFICIENCY_TTL_MS)
                         {
                             return Some(mode);
                         }
@@ -1574,7 +1603,14 @@ impl ProcessInfo {
                             }
                         });
 
-                (is_elevated, arch, cached_exe_path, efficiency_mode, user)
+                (
+                    is_elevated,
+                    arch,
+                    cached_exe_path,
+                    cached_command_line,
+                    efficiency_mode,
+                    user,
+                )
             });
 
         let mem_percent = if total_mem > 0 {
@@ -1591,15 +1627,21 @@ impl ProcessInfo {
         let name: Arc<str> = proc.name().into();
         let name_lower: Arc<str> = name.to_lowercase().into();
 
-        let (exe_path, command, command_lower): (Arc<str>, Arc<str>, Arc<str>) =
-            if !cached_exe_path.is_empty() {
-                let lower: Arc<str> = cached_exe_path.to_lowercase().into();
-                // Single allocation shared between exe_path and command (refcounted).
-                let path: Arc<str> = Arc::from(cached_exe_path);
-                (path.clone(), path, lower)
+        let exe_path: Arc<str> = if !cached_exe_path.is_empty() {
+            Arc::from(cached_exe_path)
+        } else {
+            Arc::clone(&EMPTY_ARC)
+        };
+        let (command, command_lower): (Arc<str>, Arc<str>) =
+            if let Some(cmdline) = cached_command_line {
+                let lower: Arc<str> = cmdline.to_lowercase().into();
+                (cmdline, lower)
+            } else if !exe_path.is_empty() {
+                let lower: Arc<str> = exe_path.to_lowercase().into();
+                (exe_path.clone(), lower)
             } else {
-                // No exe path: command falls back to the (already-owned) name.
-                (Arc::clone(&EMPTY_ARC), name.clone(), name_lower.clone())
+                // No exe path or command line: command falls back to the (already-owned) name.
+                (name.clone(), name_lower.clone())
             };
 
         let (exe_updated, exe_deleted) = check_exe_status(&exe_path, create_time_100ns);

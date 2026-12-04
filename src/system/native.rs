@@ -82,7 +82,8 @@ impl<'a> SystemProcess<'a> {
     /// Derive Linux-htop-style single-char process state from inline
     /// `SYSTEM_THREAD_INFORMATION` records returned in the same syscall:
     /// - `'Z'`: zero threads (terminating/zombie)
-    /// - `'R'`: at least one thread is Running (2) or Ready (1)
+    /// - `'R'`: at least one thread is Running (2), Ready (1), Standby (3), or DeferredReady (7)
+    /// - `'D'`: waiting on page-in I/O (KWAIT_REASON PageIn=2 or WrPageIn=9)
     /// - `'T'`: all threads are Waiting (5) with WaitReason == Suspended (5)
     /// - `'S'`: sleeping / waiting
     pub fn status(&self) -> u8 {
@@ -94,17 +95,27 @@ impl<'a> SystemProcess<'a> {
             };
         }
         let mut all_suspended = true;
+        let mut any_disk_wait = false;
         for t in self.threads {
-            // KTHREAD_STATE: Ready = 1, Running = 2, Waiting = 5
-            if t.thread_state == 2 || t.thread_state == 1 {
+            // KTHREAD_STATE: Ready = 1, Running = 2, Standby = 3, Waiting = 5, DeferredReady = 7
+            if matches!(t.thread_state, 1 | 2 | 3 | 7) {
                 return b'R';
             }
-            // KWAIT_REASON: Suspended = 5
+            // KWAIT_REASON: PageIn = 2, Suspended = 5, WrPageIn = 9
+            if t.thread_state == 5 && matches!(t.wait_reason, 2 | 9) {
+                any_disk_wait = true;
+            }
             if !(t.thread_state == 5 && t.wait_reason == 5) {
                 all_suspended = false;
             }
         }
-        if all_suspended { b'T' } else { b'S' }
+        if all_suspended {
+            b'T'
+        } else if any_disk_wait {
+            b'D'
+        } else {
+            b'S'
+        }
     }
 
     /// Extract name - allocates a new String

@@ -1,6 +1,6 @@
 [package]
 name = "htop-win"
-version = "0.2.17"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100.1"
 description = "A Windows clone of htop - interactive process viewer"

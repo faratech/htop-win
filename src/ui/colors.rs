@@ -506,8 +506,8 @@ impl Theme {
             border: w,
             text: w,
             label: w,
-            header_key_bg: w,
-            header_key_fg: Color::Black,
+            header_key_bg: g,
+            header_key_fg: w,
             cpu_low: w,
             cpu_mid: w,
             cpu_high: w,
@@ -773,9 +773,9 @@ impl Theme {
             load: lc,
             // Time/date
             uptime: y,
-            clock: lc,
-            date: lc,
-            hostname: lc,
+            clock: Color::Black,
+            date: Color::Black,
+            hostname: Color::Blue,
             battery: y,
             // Large number
             large_number: Color::Red,
@@ -794,11 +794,11 @@ impl Theme {
             // Failed/paused
             failed_read: Color::Red,
             paused: y,
-            // General UI - use light colors for visibility
+            // General UI - dark colors for readability on light terminal backgrounds
             border: dg,
-            text: lc,
+            text: Color::Black,
             text_dim: dg,
-            label: lb,
+            label: Color::Blue,
             // Threshold colors
             cpu_low: lg,
             cpu_mid: y,
@@ -809,18 +809,18 @@ impl Theme {
             swap_low: Color::Red,
             swap_mid: Color::Red,
             swap_high: Color::Red,
-            // Process columns - use light colors
-            pid_color: lb,
-            user_color: lc,
+            // Process columns - readable dark colors on light backgrounds
+            pid_color: Color::Blue,
+            user_color: Color::Black,
             priority_color: lg,
             threads_color: m,
-            time_color: lb,
+            time_color: Color::Blue,
             // Status
             status_running: lg,
             status_sleeping: dg,
             status_disk_wait: Color::Red,
             status_zombie: Color::Red,
-            status_stopped: lc,
+            status_stopped: Color::Blue,
             // Highlight
             tagged: lb,
             new_process: lg,
@@ -849,10 +849,10 @@ impl Theme {
             // Function bar - ColorPair(Black, Cyan)
             function_bar_bg: c,
             function_bar_fg: b,
-            // Header - ColorPair(Black, Cyan)
+            // Header - ColorPair(Black, Cyan), active sort = White/Black
             header_bg: c,
             header_fg: b,
-            header_key_bg: c,
+            header_key_bg: w,
             header_key_fg: b,
             // Selection - ColorPair(Black, White), follow = Yellow
             selection_bg: w,
@@ -996,10 +996,10 @@ impl Theme {
             // Function bar - ColorPair(Black, Green)
             function_bar_bg: g,
             function_bar_fg: b,
-            // Header - ColorPair(Black, Green)
+            // Header - ColorPair(Black, Green), active sort = Cyan/Black
             header_bg: g,
             header_fg: b,
-            header_key_bg: g,
+            header_key_bg: c,
             header_key_fg: b,
             // Selection - ColorPair(Black, Cyan), follow = Yellow
             selection_bg: c,
@@ -1164,10 +1164,10 @@ impl Theme {
             // Function bar - Black on Cyan
             function_bar_bg: n8,
             function_bar_fg: n0,
-            // Header - Black on Cyan
+            // Header - Black on Cyan, active sort = Snow Storm/Polar Night
             header_bg: n8,
             header_fg: n0,
-            header_key_bg: n8,
+            header_key_bg: n6,
             header_key_fg: n0,
             // Selection - Black on Cyan
             selection_bg: n8,
@@ -1310,6 +1310,27 @@ impl Theme {
             'Z' => self.status_zombie,
             'T' | 't' => self.status_stopped,
             _ => self.text,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_terminal_text_and_all_theme_sort_headers_have_distinct_colors() {
+        let lt = Theme::light_terminal();
+        assert_ne!(lt.text, Color::LightCyan);
+        assert_ne!(lt.user_color, Color::LightCyan);
+        assert_ne!(lt.hostname, Color::LightCyan);
+
+        for scheme in ColorScheme::all() {
+            let t = scheme.theme();
+            assert!(
+                t.header_key_bg != t.header_bg || t.header_key_fg != t.header_fg,
+                "{scheme:?} must distinguish active sort column header from normal header"
+            );
         }
     }
 }

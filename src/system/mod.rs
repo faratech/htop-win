@@ -60,6 +60,7 @@ mod d3dkmt {
     pub fn refresh() -> AdapterSnapshot {
         AdapterSnapshot::default()
     }
+    pub fn reset_sample_baseline() {}
     pub fn process_stats(_processes: &[(u32, u64)]) -> HashMap<u32, ProcAdapterStats> {
         HashMap::new()
     }
@@ -76,7 +77,8 @@ mod process;
 pub use cpu::{CpuInfo, debug_dump as cpu_debug_dump};
 pub use d3dkmt::{
     GpuInfo, NpuInfo, debug_dump as gpu_debug_dump, gpu_names, has_tracked_adapters,
-    set_gpu_full_sweep, set_gpu_process_stats_enabled, set_gpu_selection, set_gpu_viewport_pids,
+    process_stats_enabled, set_gpu_full_sweep, set_gpu_process_stats_enabled, set_gpu_selection,
+    set_gpu_viewport_pids,
     set_npu_process_stats_enabled,
 };
 pub use memory::{MemoryInfo, format_bytes, push_bytes};
@@ -393,10 +395,10 @@ fn get_network_stats() -> bool {
             interfaces.clear();
             for entry in entries {
                 // Skip loopback, non-operational, and NDIS Lightweight Filter
-                // pseudo-interfaces (bit 2 of InterfaceAndOperStatusFlags is
-                // `FilterInterface`, which otherwise double/triple-counts traffic
-                // stacked on top of physical NICs).
-                let is_filter = (entry.InterfaceAndOperStatusFlags._bitfield & 0x04) != 0;
+                // pseudo-interfaces (bit 1 of InterfaceAndOperStatusFlags is
+                // `FilterInterface` = 0x02; bit 2 = 0x04 is `ConnectorPresent`,
+                // which is set on physical NICs).
+                let is_filter = (entry.InterfaceAndOperStatusFlags._bitfield & 0x02) != 0;
                 if entry.OperStatus == IfOperStatusUp
                     && entry.Type != IF_TYPE_SOFTWARE_LOOPBACK
                     && !is_filter
@@ -450,7 +452,8 @@ pub mod collect_gates {
     pub const CPU: u8 = 1 << 2;
     pub const GPU: u8 = 1 << 3;
     pub const NPU: u8 = 1 << 4;
-    pub const ALL: u8 = NET | BATTERY | CPU | GPU | NPU;
+    pub const MEM: u8 = 1 << 5;
+    pub const ALL: u8 = NET | BATTERY | CPU | GPU | NPU | MEM;
 }
 
 static COLLECT_GATES: std::sync::atomic::AtomicU8 =
@@ -472,6 +475,39 @@ impl SystemMetrics {
     /// Does NOT refresh processes - use get_processes_native() for that
     pub fn refresh(&mut self) {
         self.refresh_with(true);
+    }
+
+    /// Clone only the UI-facing snapshot fields, skipping collector-only
+    /// rate-delta state (`prev_network` HashMap).
+    pub fn snapshot_clone(&self) -> Self {
+        Self {
+            cpu: self.cpu.clone(),
+            memory: self.memory.clone(),
+            uptime: self.uptime,
+            hostname: self.hostname.clone(),
+            tasks_total: self.tasks_total,
+            tasks_running: self.tasks_running,
+            tasks_sleeping: self.tasks_sleeping,
+            threads_total: self.threads_total,
+            net_rx_bytes: self.net_rx_bytes,
+            net_tx_bytes: self.net_tx_bytes,
+            net_rx_rate: self.net_rx_rate,
+            net_tx_rate: self.net_tx_rate,
+            disk_read_bytes: self.disk_read_bytes,
+            disk_write_bytes: self.disk_write_bytes,
+            disk_read_rate: self.disk_read_rate,
+            disk_write_rate: self.disk_write_rate,
+            battery_percent: self.battery_percent,
+            battery_charging: self.battery_charging,
+            battery_absent_ticks: 0,
+            last_collect_gates: self.last_collect_gates,
+            gpu: self.gpu.clone(),
+            npu: self.npu.clone(),
+            prev_network: None,
+            prev_net_sample: None,
+            logical_processor_count: self.logical_processor_count,
+            last_native_refresh: self.last_native_refresh,
+        }
     }
 
     /// The first collection, for the first frame: everything except a CPU
@@ -511,6 +547,9 @@ impl SystemMetrics {
         if newly_enabled & collect_gates::CPU != 0 {
             cpu::reset_first_sample();
         }
+        if newly_enabled & (collect_gates::GPU | collect_gates::NPU) != 0 {
+            d3dkmt::reset_sample_baseline();
+        }
 
         // Update CPU info using native API
         // In-place refresh keeps the per-core vecs' capacity across ticks.
@@ -522,8 +561,11 @@ impl SystemMetrics {
             }
         }
 
-        // Update memory info using native API
-        self.memory = MemoryInfo::from_native();
+        // Update memory info using native API (always populate once on startup
+        // so `TOTAL_MEM` is available for process `MEM%` even if the header is hidden).
+        if gates & collect_gates::MEM != 0 || self.memory.total == 0 {
+            self.memory = MemoryInfo::from_native();
+        }
 
         // Update uptime
         self.uptime = get_uptime();

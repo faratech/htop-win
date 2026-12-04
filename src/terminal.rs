@@ -173,7 +173,6 @@ impl Layout {
         let mut sizes: Vec<i32> = vec![0; self.constraints.len()];
         let mut remaining = total;
         let mut flex_count = 0;
-        let mut min_values: Vec<i32> = vec![0; self.constraints.len()];
 
         // First pass: fixed sizes (Length, Percentage, Ratio)
         // Min and Fill are flexible - they start at minimum and can grow
@@ -195,7 +194,6 @@ impl Layout {
                 }
                 Constraint::Min(min) => {
                     // Reserve minimum, but track as flexible
-                    min_values[i] = *min as i32;
                     sizes[i] = (*min as i32).min(remaining);
                     remaining -= sizes[i];
                     flex_count += 1;
@@ -1810,9 +1808,8 @@ pub(crate) fn diff_frame(
                 }
 
                 if !wrote_any {
+                    // SGR 0 (Attribute::Reset) resets fg, bg, and all attributes.
                     sink.set_attribute(Attribute::Reset)?;
-                    sink.set_fg(Color::Reset)?;
-                    sink.set_bg(Color::Reset)?;
                     wrote_any = true;
                 }
 
@@ -1887,8 +1884,8 @@ pub(crate) fn diff_frame(
                 }
 
                 // Batch contiguous same-style cells into one print call.
-                let symbol = sanitized_terminal_symbol(&cell.symbol);
-                run_buf.push_str(symbol.as_ref());
+                // Every BufferCell mutator already sanitizes control chars/tabs.
+                run_buf.push_str(cell.symbol.as_str());
                 front.content[i].clone_from(cell);
                 cursor_x = Some(x + 1 + cont_len);
             }
@@ -1903,8 +1900,6 @@ pub(crate) fn diff_frame(
         }
 
         sink.set_attribute(Attribute::Reset)?;
-        sink.set_fg(Color::Reset)?;
-        sink.set_bg(Color::Reset)?;
         Ok(true)
     })
 }

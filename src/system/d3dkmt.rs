@@ -689,6 +689,16 @@ fn aggregate_gpus(per_adapter: &[(AdapterClass, AdapterMetrics)]) -> Option<Adap
     Some(info)
 }
 
+/// Reset the system GPU/NPU utilization baseline (e.g., when the GPU/NPU
+/// collection gate transitions off -> on after the header was hidden).
+pub fn reset_sample_baseline() {
+    if let Ok(mut guard) = ADAPTER_STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        state.last_sample = None;
+    }
+}
+
 /// Refresh system-wide GPU/NPU metrics. Both fields are None when no tracked
 /// adapter exists. Steady state is a mutex lock plus the statistics queries;
 /// every TOPOLOGY_CHECK_INTERVAL one extra enumeration syscall compares the
@@ -765,7 +775,13 @@ fn refresh_at_with(
                     a.prev_node_running.clone_from(&o.prev_node_running);
                 }
                 _ => {
-                    let _ = query_metrics(a, None);
+                    // Only pre-seed newly discovered adapters when we already
+                    // have an active sampling clock; on initial detection
+                    // (`last_sample.is_none()`), the main loop below runs with
+                    // `elapsed = None` and primes every adapter in one pass.
+                    if state.last_sample.is_some() {
+                        let _ = query_metrics(a, None);
+                    }
                 }
             }
         }
@@ -889,17 +905,30 @@ pub fn process_stats(processes: &[(u32, u64)]) -> HashMap<u32, ProcAdapterStats>
                 .iter()
                 .any(|a| a.class == AdapterClass::Gpu && a.name == sel)
         });
+        // Match `aggregate_gpus`: when multiple identical GPUs share the pinned
+        // name, select only the first matching adapter.
+        let mut matched_selected_gpu = false;
         let adapters = state
             .adapters
             .iter()
-            .map(|a| ProcAdapterDesc {
-                class: a.class,
-                luid: a.luid,
-                node_count: a.node_count,
-                segment_count: a.segment_count,
-                selected_gpu: !has_selected_gpu
-                    || a.class != AdapterClass::Gpu
-                    || selected_gpu_name.as_deref() == Some(a.name.as_str()),
+            .map(|a| {
+                let selected_gpu = if !has_selected_gpu || a.class != AdapterClass::Gpu {
+                    true
+                } else if !matched_selected_gpu
+                    && selected_gpu_name.as_deref() == Some(a.name.as_str())
+                {
+                    matched_selected_gpu = true;
+                    true
+                } else {
+                    false
+                };
+                ProcAdapterDesc {
+                    class: a.class,
+                    luid: a.luid,
+                    node_count: a.node_count,
+                    segment_count: a.segment_count,
+                    selected_gpu,
+                }
             })
             .collect();
         (
@@ -1181,13 +1210,18 @@ pub fn debug_dump() -> String {
                     cm = seg.BytesCommitted,
                     rs = seg.BytesResident
                 );
+                let limit = if seg.CommitLimit == u64::MAX {
+                    0
+                } else {
+                    seg.CommitLimit
+                };
                 if ap {
                     shared_used = shared_used.saturating_add(used);
                 } else {
                     ded_used = ded_used.saturating_add(used);
-                    ded_total = ded_total.saturating_add(seg.CommitLimit);
+                    ded_total = ded_total.saturating_add(limit);
                 }
-                mem_total = mem_total.saturating_add(seg.CommitLimit);
+                mem_total = mem_total.saturating_add(limit);
             }
             let _ = writeln!(
                 out,

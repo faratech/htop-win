@@ -380,7 +380,7 @@ impl DataCollector {
 
         if data_tx
             .publish(SystemSnapshot {
-                metrics: metrics.clone(),
+                metrics: metrics.snapshot_clone(),
                 processes: std::mem::take(&mut processes),
                 refresh_duration: start.elapsed(),
                 enrichment,
@@ -482,7 +482,7 @@ impl DataCollector {
                     let mut reset_flag = true;
                     reset_rates_after_pause(&mut reset_flag, &mut metrics, &mut processes);
                     match data_tx.publish(SystemSnapshot {
-                        metrics: metrics.clone(),
+                        metrics: metrics.snapshot_clone(),
                         processes: std::mem::take(&mut processes),
                         refresh_duration: duration,
                         enrichment,
@@ -513,7 +513,7 @@ impl DataCollector {
                 // Move the vec without cloning. If the UI has not consumed the
                 // previous snapshot, replace it and reuse that older buffer.
                 match data_tx.publish(SystemSnapshot {
-                    metrics: metrics.clone(),
+                    metrics: metrics.snapshot_clone(),
                     processes: std::mem::take(&mut processes),
                     refresh_duration: duration,
                     enrichment,

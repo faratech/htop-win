@@ -1921,6 +1921,7 @@ impl App {
             self.canonical_enrichment = snapshot.enrichment;
             let replaced = std::mem::replace(&mut self.processes, snapshot.processes);
             self.update_displayed_processes();
+            self.needs_process_update = false;
             self.refresh_process_info_stats();
             if self.pending_user_select && self.canonical_enrichment.user {
                 self.open_user_select_dialog();
@@ -2055,6 +2056,11 @@ impl App {
             || self.config.show_uptime_meter
         {
             bits |= collect_gates::CPU;
+        }
+        if (self.config.show_memory_meter && self.config.memory_meter_mode != MeterMode::Hidden)
+            || self.config.show_swap_meter
+        {
+            bits |= collect_gates::MEM;
         }
 
         // Net / Dsk / Bat are filler meters; their visibility comes from the
@@ -2284,14 +2290,16 @@ impl App {
         // the way (see `run_deferred_enrichment`).
         let requirements = self.visible_enrichment();
         let rows = self.enriched_process_indices();
-        // Push visible viewport PIDs to D3DKMT so GPU/NPU per-process stats only
-        // query visible rows when not sorting by a GPU/NPU column.
-        let viewport_pids: Vec<(u32, u64)> = rows
-            .iter()
-            .filter_map(|&idx| self.processes.get(idx))
-            .map(|p| (p.pid, p.create_time_100ns))
-            .collect();
-        crate::system::set_gpu_viewport_pids(viewport_pids);
+        // Push visible viewport PIDs to D3DKMT only when GPU/NPU per-process
+        // stats are actually enabled, avoiding a Vec alloc + lock on every scroll.
+        if crate::system::process_stats_enabled() {
+            let viewport_pids: Vec<(u32, u64)> = rows
+                .iter()
+                .filter_map(|&idx| self.processes.get(idx))
+                .map(|p| (p.pid, p.create_time_100ns))
+                .collect();
+            crate::system::set_gpu_viewport_pids(viewport_pids);
+        }
         self.enrichment_pending = !rows.is_empty()
             && crate::system::apply_cached_metadata(&mut self.processes, &rows, requirements);
     }
@@ -2399,8 +2407,14 @@ impl App {
     /// filter pass, so this reads no process); text columns compare in place.
     fn sort_order(&self, order: &mut [(u64, usize)]) {
         let text: fn(&ProcessInfo) -> &str = match self.sort_column {
-            SortColumn::User => |p| &p.user,
-            SortColumn::Command => self.command_text(),
+            SortColumn::User => |p| &p.user_lower,
+            SortColumn::Command => {
+                if self.config.show_program_path {
+                    |p| &p.command_lower
+                } else {
+                    |p| &p.name_lower
+                }
+            }
             _ => {
                 order.sort_unstable();
                 return;
@@ -2574,7 +2588,11 @@ impl App {
                         continue;
                     }
 
-                    // One shared allocation per visited node; every child bumps
+                    if child_slice.is_empty() {
+                        continue;
+                    }
+
+                    // One shared allocation per non-leaf node; every child bumps
                     // the refcount instead of cloning the ancestor chain.
                     let child_parent_prefix: Arc<str> = if pending.depth == 0 {
                         Arc::clone(&empty_prefix)
@@ -2855,6 +2873,9 @@ impl App {
             self.sort_column = column;
             self.sort_ascending = column.default_ascending();
         }
+        if self.active_tab == 0 {
+            self.cli_preserved.tab0_sort = None;
+        }
         self.needs_process_update = true;
     }
 
@@ -2918,6 +2939,7 @@ impl App {
             p.name_lower.contains(&self.search_string_lower)
                 || p.command_lower.contains(&self.search_string_lower)
         }) {
+            self.follow_pid = None;
             self.selected_index = idx;
             self.ensure_visible();
         }
@@ -2941,6 +2963,7 @@ impl App {
             if p.name_lower.contains(&self.search_string_lower)
                 || p.command_lower.contains(&self.search_string_lower)
             {
+                self.follow_pid = None;
                 self.selected_index = idx;
                 self.ensure_visible();
                 break;
@@ -2970,6 +2993,7 @@ impl App {
             if p.name_lower.contains(&self.search_string_lower)
                 || p.command_lower.contains(&self.search_string_lower)
             {
+                self.follow_pid = None;
                 self.selected_index = idx;
                 self.ensure_visible();
                 break;
@@ -3127,14 +3151,14 @@ impl App {
             DialogState::Priority { identity, name, .. } => (*identity, name.clone()),
             _ => return,
         };
-        // Apply to tagged processes only when the dialog's target itself is tagged;
-        // otherwise apply strictly to the process shown in the dialog.
-        let targets: Vec<ProcessIdentity> =
-            if !self.tagged_pids.is_empty() && self.tagged_pids.contains(&identity) {
-                self.tagged_pids.iter().copied().collect()
-            } else {
-                vec![identity]
-            };
+        // Apply to all tagged processes when any are tagged (matching F9/E and
+        // Linux htop's Space-tag-then-act workflow); otherwise apply to the
+        // process shown in the dialog.
+        let targets: Vec<ProcessIdentity> = if !self.tagged_pids.is_empty() {
+            self.tagged_pids.iter().copied().collect()
+        } else {
+            vec![identity]
+        };
         let mut ok_count = 0usize;
         let mut last_err = None;
         for target in &targets {
@@ -3723,7 +3747,7 @@ impl App {
         let index = if let Some(filter) = selected_user {
             users
                 .iter()
-                .position(|u| u == filter)
+                .position(|u| u.eq_ignore_ascii_case(filter))
                 .map(|i| i + 1)
                 .unwrap_or(0)
         } else {
@@ -3815,14 +3839,14 @@ impl App {
             self.last_error = Some(("Cannot set empty affinity mask".to_string(), Instant::now()));
             return;
         }
-        // Apply to tagged processes only when the dialog's target itself is tagged;
-        // otherwise apply strictly to the process shown in the dialog.
-        let targets: Vec<ProcessIdentity> =
-            if !self.tagged_pids.is_empty() && self.tagged_pids.contains(&identity) {
-                self.tagged_pids.iter().copied().collect()
-            } else {
-                vec![identity]
-            };
+        // Apply to all tagged processes when any are tagged (matching F9/E and
+        // Linux htop's Space-tag-then-act workflow); otherwise apply to the
+        // process shown in the dialog.
+        let targets: Vec<ProcessIdentity> = if !self.tagged_pids.is_empty() {
+            self.tagged_pids.iter().copied().collect()
+        } else {
+            vec![identity]
+        };
         let mut ok_count = 0usize;
         let mut last_err = None;
         for target in &targets {
@@ -3899,6 +3923,7 @@ impl App {
             if let Some(identity) = match_identity
                 && let Some(index) = self.display_position(|process| process.identity() == identity)
             {
+                self.follow_pid = None;
                 self.selected_index = index;
                 self.ensure_visible();
             }
@@ -3919,6 +3944,7 @@ impl App {
                 .find(|(_, process)| process.pid == parent_pid)
                 .map(|(index, process)| (index, process.identity()));
             if let Some((index, identity)) = parent {
+                self.follow_pid = None;
                 self.selected_index = index;
                 self.ensure_visible();
                 self.collapsed_pids.insert(identity);
@@ -4439,10 +4465,13 @@ mod tests {
     fn command_sort_uses_displayed_text_and_keeps_ties_in_collector_order() {
         let mut alpha = process(1, 0);
         alpha.name = "Alpha.exe".into();
+        alpha.name_lower = "alpha.exe".into();
         let mut zulu = process(2, 0);
         zulu.name = "Zulu.exe".into();
+        zulu.name_lower = "zulu.exe".into();
         let mut alpha_tie = process(3, 0);
         alpha_tie.name = alpha.name.clone();
+        alpha_tie.name_lower = alpha.name_lower.clone();
         let mut app = App::new(Config::default());
         app.processes = vec![alpha, zulu, alpha_tie];
         app.sort_column = SortColumn::Command;
@@ -4454,13 +4483,16 @@ mod tests {
                 "Alpha.exe"
             }
             .into();
+            app.processes[0].command_lower = app.processes[0].command.to_lowercase().into();
             app.processes[1].command = if paths_cached {
                 r"C:\a\Zulu.exe"
             } else {
                 "Zulu.exe"
             }
             .into();
+            app.processes[1].command_lower = app.processes[1].command.to_lowercase().into();
             app.processes[2].command = app.processes[0].command.clone();
+            app.processes[2].command_lower = app.processes[0].command_lower.clone();
             for show_program_path in [true, false] {
                 app.config.show_program_path = show_program_path;
                 for ascending in [false, true] {
@@ -4589,14 +4621,14 @@ mod tests {
             SortColumn::Res => a.resident_mem.cmp(&b.resident_mem),
             SortColumn::Time => a.cpu_time.cmp(&b.cpu_time),
             SortColumn::PPid => a.parent_pid.cmp(&b.parent_pid),
-            SortColumn::User => a.user.cmp(&b.user),
+            SortColumn::User => a.user_lower.cmp(&b.user_lower),
             SortColumn::Priority | SortColumn::PriorityClass => a.priority.cmp(&b.priority),
             SortColumn::Threads => a.thread_count.cmp(&b.thread_count),
             SortColumn::Virt => a.virtual_mem.cmp(&b.virtual_mem),
             SortColumn::Shr => a.shared_mem.cmp(&b.shared_mem),
             SortColumn::Status => a.status.cmp(&b.status),
             SortColumn::StartTime => a.start_time.cmp(&b.start_time),
-            SortColumn::Command => a.name.cmp(&b.name),
+            SortColumn::Command => a.name_lower.cmp(&b.name_lower),
             SortColumn::Elevated => a.is_elevated.cmp(&b.is_elevated),
             SortColumn::Arch => a.arch.sort_rank().cmp(&b.arch.sort_rank()),
             SortColumn::Efficiency => a.efficiency_mode.cmp(&b.efficiency_mode),
@@ -4657,7 +4689,9 @@ mod tests {
                 p.gpu_memory = next(3) << 20;
                 p.npu_memory = next(3) << 20;
                 p.user = Arc::from(["alice", "bob", "SYSTEM"][next(3) as usize]);
+                p.user_lower = Arc::from(p.user.to_lowercase());
                 p.command = Arc::from(["C:\\a.exe", "C:\\b.exe", "b"][next(3) as usize]);
+                p.command_lower = Arc::from(p.command.to_lowercase());
                 p
             })
             .collect();
@@ -4759,6 +4793,35 @@ mod tests {
         app.processes = vec![process(1, 0)];
         app.update_displayed_processes();
         assert_eq!(app.selected_process().map(|p| p.pid), Some(1));
+    }
+
+    #[test]
+    fn follow_mode_clears_on_search_and_pid_jump() {
+        let mut app = App::new(Config::default());
+        app.visible_height = 10;
+        let mut p1 = process(100, 0);
+        p1.name = Arc::from("alpha.exe");
+        p1.name_lower = Arc::from("alpha.exe");
+        let mut p2 = process(200, 0);
+        p2.name = Arc::from("beta.exe");
+        p2.name_lower = Arc::from("beta.exe");
+        app.processes = vec![p1, p2];
+        app.canonical_enrichment = app.canonical_enrichment_requirements();
+        app.update_displayed_processes();
+
+        // Enable follow on PID 100
+        app.follow_pid = Some(app.processes[0].identity());
+        app.search_string = "beta".into();
+        app.search_string_lower = "beta".into();
+        app.find_next();
+        assert_eq!(app.follow_pid, None);
+        assert_eq!(app.selected_process().map(|p| p.pid), Some(200));
+
+        // Re-enable follow on PID 200 and jump to PID 100 via digit prefix
+        app.follow_pid = Some(app.processes[1].identity());
+        app.handle_pid_digit('1');
+        assert_eq!(app.follow_pid, None);
+        assert_eq!(app.selected_process().map(|p| p.pid), Some(100));
     }
 
     #[test]

@@ -24,9 +24,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.ui_bounds.clear_regions();
 
     // Reset cached dialog geometry; the active dialog's draw fn repopulates it.
+    // Preserve `dialog_list_offset` while a dialog remains open so scrolled list
+    // dialogs don't jump or mis-target double-clicks.
     app.dialog_area = None;
     app.dialog_inner = None;
-    app.dialog_list_offset = 0;
+    if matches!(app.dialog, crate::app::DialogState::None) {
+        app.dialog_list_offset = 0;
+    }
     app.dialog_header_rows = 0;
     app.dialog_scroll_rows = 0;
 

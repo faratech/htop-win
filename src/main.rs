@@ -512,14 +512,15 @@ fn panic_message<'a>(info: &'a std::panic::PanicHookInfo<'_>) -> &'a str {
     }
 }
 
-fn load_session_config(args: &Args) -> (Config, bool) {
+fn load_session_config(args: &Args) -> (Config, Config, bool) {
     // Load this before terminal setup because mouse capture is itself a
     // persisted setting, not merely an in-app rendering preference.
     let first_run = !Config::config_path().is_some_and(|path| path.exists());
-    let mut config = Config::load();
+    let disk_config = Config::load();
+    let mut config = disk_config.clone();
     apply_config_overrides(&mut config, args);
 
-    (config, first_run)
+    (disk_config, config, first_run)
 }
 
 fn apply_config_overrides(config: &mut Config, args: &Args) {
@@ -563,6 +564,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Validate `-s` / `--sort` before entering raw mode or the alternate screen
+    // so `-s help` prints cleanly to stdout and exits 0.
+    let cli_sort = if let Some(ref sort) = args.sort {
+        if sort.eq_ignore_ascii_case("help") {
+            let names: Vec<&str> = app::SortColumn::all().iter().map(|c| c.name()).collect();
+            println!("Available sort columns: {}", names.join(", "));
+            return Ok(());
+        }
+        let Some(col) = app::SortColumn::from_cli_name(sort) else {
+            eprintln!("Error: Unknown sort column: {sort} (use -s help to list columns)");
+            std::process::exit(1);
+        };
+        Some(col)
+    } else {
+        None
+    };
+
     if args.gpu_debug {
         print!("{}", system::gpu_debug_dump());
         return Ok(());
@@ -589,7 +607,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let (config, first_run) = load_session_config(&args);
+    let (disk_config, config, first_run) = load_session_config(&args);
     let mouse_enabled = config.mouse_enabled && !args.no_mouse;
 
     // Apply any pending update before starting (downloaded in previous session)
@@ -656,8 +674,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // restore_terminal() call below.
     enable_raw_mode()?;
 
-    let (result, bench_stats, process_count) =
-        run_tui(&args, update_just_applied, config, first_run, mouse_enabled);
+    let (result, bench_stats, process_count) = run_tui(
+        &args,
+        cli_sort,
+        update_just_applied,
+        disk_config,
+        config,
+        first_run,
+        mouse_enabled,
+    );
 
     // Restore terminal — the one restore point for both Ok and error returns
     restore_terminal();
@@ -683,7 +708,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// delivered even when the session ends in an error).
 fn run_tui(
     args: &Args,
+    cli_sort: Option<app::SortColumn>,
     update_just_applied: bool,
+    disk_config: Config,
     config: Config,
     first_run: bool,
     mouse_enabled: bool,
@@ -696,7 +723,9 @@ fn run_tui(
     let mut process_count = 0;
     let result = run_tui_inner(
         args,
+        cli_sort,
         update_just_applied,
+        disk_config,
         config,
         first_run,
         mouse_enabled,
@@ -708,9 +737,12 @@ fn run_tui(
 
 /// Everything between raw-mode setup and terminal restore. Any `?` failure in
 /// here propagates back to main(), which restores the terminal exactly once.
+#[allow(clippy::too_many_arguments)]
 fn run_tui_inner(
     args: &Args,
+    cli_sort: Option<app::SortColumn>,
     update_just_applied: bool,
+    disk_config: Config,
     config: Config,
     first_run: bool,
     mouse_enabled: bool,
@@ -741,7 +773,6 @@ fn run_tui_inner(
 
     // Record original persisted values for any CLI overrides so saving config
     // during the session never permanently overwrites config.json with transient flags.
-    let disk_config = Config::load();
     if args.delay.is_some() || args.benchmark.is_some() {
         app.cli_preserved.refresh_rate_ms = Some(disk_config.refresh_rate_ms);
     }
@@ -761,7 +792,7 @@ fn run_tui_inner(
     if args.no_auto_update {
         app.cli_preserved.auto_update = Some(disk_config.auto_update);
     }
-    if args.sort.is_some() {
+    if cli_sort.is_some() {
         app.cli_preserved.tab0_sort = Some((app.sort_column, app.sort_ascending));
     }
 
@@ -770,14 +801,8 @@ fn run_tui_inner(
         app.user_filter = Some(user.clone());
     }
 
-    // Apply sort column from CLI (supports all 28 columns + `-s help`)
-    if let Some(ref sort) = args.sort {
-        if sort.eq_ignore_ascii_case("help") {
-            let names: Vec<&str> = app::SortColumn::all().iter().map(|c| c.name()).collect();
-            return Err(format!("Available sort columns: {}", names.join(", ")).into());
-        }
-        let col = app::SortColumn::from_cli_name(sort)
-            .ok_or_else(|| format!("Unknown sort column: {sort} (use -s help to list columns)"))?;
+    // Apply pre-validated sort column from CLI
+    if let Some(col) = cli_sort {
         app.sort_column = col;
         app.sort_ascending = col.default_ascending();
     }

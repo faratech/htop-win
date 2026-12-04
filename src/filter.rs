@@ -234,12 +234,11 @@ impl ClassItem {
                     if up >= *lo && up <= *hi {
                         return true;
                     }
-                }
-                if !lo.is_ascii() || !hi.is_ascii() {
-                    let lo_l = lower_char(*lo);
-                    let hi_l = lower_char(*hi);
-                    if lo_l <= hi_l && ch >= lo_l && ch <= hi_l {
-                        return true;
+                } else if !ch.is_ascii() {
+                    for up in ch.to_uppercase() {
+                        if up >= *lo && up <= *hi {
+                            return true;
+                        }
                     }
                 }
                 false
@@ -326,29 +325,39 @@ impl<'a> Parser<'a> {
 
     fn parse_quantified(&mut self) -> Result<Expr, ()> {
         let mut expr = self.parse_atom()?;
-        loop {
-            let (min, max) = match self.peek() {
-                Some('*') => {
-                    self.pos += 1;
-                    (0, None)
-                }
-                Some('+') => {
-                    self.pos += 1;
-                    (1, None)
-                }
-                Some('?') => {
-                    self.pos += 1;
-                    (0, Some(1))
-                }
-                Some('{') => match self.try_parse_braced_quantifier()? {
-                    Some(bounds) => bounds,
-                    None => break,
-                },
-                _ => break,
-            };
+        let bounds = match self.peek() {
+            Some('*') => {
+                self.pos += 1;
+                Some((0, None))
+            }
+            Some('+') => {
+                self.pos += 1;
+                Some((1, None))
+            }
+            Some('?') => {
+                self.pos += 1;
+                Some((0, Some(1)))
+            }
+            Some('{') => self.try_parse_braced_quantifier()?,
+            _ => None,
+        };
+        if let Some((min, max)) = bounds {
             // Consume optional lazy modifier `?` (identical for boolean is_match).
             if self.peek() == Some('?') {
                 self.pos += 1;
+            }
+            // Reject ungrouped stacked quantifiers (e.g. `c++`, `g++`, `notepad++`, `a+*`)
+            // so FilterPattern cleanly falls back to literal substring matching.
+            match self.peek() {
+                Some('*' | '+' | '?') => return Err(()),
+                Some('{') => {
+                    let saved = self.pos;
+                    if self.try_parse_braced_quantifier()?.is_some() {
+                        return Err(());
+                    }
+                    self.pos = saved;
+                }
+                _ => {}
             }
             // Anchors cannot be quantified meaningfully; treat as syntax error.
             if matches!(expr, Expr::AnchorStart | Expr::AnchorEnd) {
@@ -438,7 +447,21 @@ impl<'a> Parser<'a> {
             '(' => self.parse_group(),
             '[' => self.parse_class(),
             '\\' => self.parse_escape(),
-            other => Ok(Expr::Atom(CharMatcher::Literal(lower_char(other)))),
+            other => {
+                if other.is_ascii() {
+                    Ok(Expr::Atom(CharMatcher::Literal(other.to_ascii_lowercase())))
+                } else {
+                    let mut lowered: Vec<Expr> = other
+                        .to_lowercase()
+                        .map(|lc| Expr::Atom(CharMatcher::Literal(lc)))
+                        .collect();
+                    match lowered.len() {
+                        0 => Ok(Expr::Atom(CharMatcher::Literal(other))),
+                        1 => Ok(lowered.pop().unwrap()),
+                        _ => Ok(Expr::Concat(lowered)),
+                    }
+                }
+            }
         }
     }
 
@@ -1089,6 +1112,34 @@ mod tests {
         assert!(matches(r"[A-Z]+\.exe$", "RUSTC.EXE"));
         assert!(matches(r"[]a]", "]"));
         assert!(matches(r"[]a]", "a"));
+    }
+
+    #[test]
+    fn stacked_quantifiers_fall_back_to_literal_for_cpp_names() {
+        for pat in ["c++", "g++", "clang++", "notepad++", "a+*", "a+??"] {
+            let fp = FilterPattern::new(pat);
+            assert!(
+                matches!(fp.matcher, FilterMatcher::LiteralFallback),
+                "{pat} should fall back to literal"
+            );
+        }
+        assert!(matches("notepad++", "notepad++.exe"));
+        assert!(!matches("notepad++", "notepad.exe"));
+        assert!(matches("c++", "c++.exe"));
+        assert!(!matches("c++", "chrome.exe"));
+    }
+
+    #[test]
+    fn unicode_case_folding_in_ranges_and_multichar_lowercase() {
+        // [À-ß] (0xC0..=0xDF) should match lowercase 'à'..'þ'
+        assert!(matches("^[À-ß]$", "à"));
+        assert!(matches("^[À-ß]$", "ö"));
+        // [A-Ö] (0x41..=0xD6) must not falsely match '×' (0xD7) or 'ø' (0xF8)
+        assert!(!matches("^[A-Ö]$", "×"));
+        assert!(!matches("^[A-Ö]$", "ø"));
+        // Multi-char lowercase: 'İ' (U+0130) -> "i\u{307}"
+        assert!(matches("^İ$", "İ"));
+        assert!(!matches("^İ$", "i"));
     }
 
     #[test]

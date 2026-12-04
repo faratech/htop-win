@@ -278,7 +278,10 @@ fn compute_core_breakdown(
 /// across all processor groups. Uses 1 syscall on <=64-core hosts and 1 syscall
 /// per processor group via `NtQuerySystemInformationEx` on >64-core hosts.
 #[cfg(windows)]
-fn sample_all_processors(out: &mut Vec<ProcessorPerfSample>) -> bool {
+fn sample_all_processors(
+    out: &mut Vec<ProcessorPerfSample>,
+    group_buf: &mut Vec<ProcessorPerfSample>,
+) -> bool {
     use windows::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemProcessorPerformanceInformation,
     };
@@ -321,8 +324,8 @@ fn sample_all_processors(out: &mut Vec<ProcessorPerfSample>) -> bool {
         return !out.is_empty();
     }
 
-    // Multi-group host (>64 logical processors): query each group individually.
-    let mut group_buf: Vec<ProcessorPerfSample> = Vec::with_capacity(64);
+    // Multi-group host (>64 logical processors): query each group individually,
+    // reusing `group_buf` across ticks to avoid a per-tick allocation.
     for group in 0..groups {
         let count = unsafe { GetActiveProcessorCount(group) } as usize;
         if count == 0 {
@@ -370,6 +373,7 @@ fn get_cpu_info_nt_into(core_usage: &mut Vec<f32>, breakdowns: &mut Vec<CpuBreak
     struct NtCpuState {
         prev: Vec<ProcessorPerfSample>,
         cur: Vec<ProcessorPerfSample>,
+        group_buf: Vec<ProcessorPerfSample>,
     }
 
     static NT_CPU_STATE: Mutex<Option<NtCpuState>> = Mutex::new(None);
@@ -381,7 +385,7 @@ fn get_cpu_info_nt_into(core_usage: &mut Vec<f32>, breakdowns: &mut Vec<CpuBreak
         state.prev.clear();
     }
 
-    if !sample_all_processors(&mut state.cur) {
+    if !sample_all_processors(&mut state.cur, &mut state.group_buf) {
         zero_readings(cached_processor_layout_len(), core_usage, breakdowns);
         return;
     }

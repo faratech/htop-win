@@ -438,6 +438,9 @@ fn handle_normal_keys(app: &mut App, key: KeyEvent) -> bool {
         // Reverse sort
         KeyCode::Char('I') => {
             app.sort_ascending = !app.sort_ascending;
+            if app.active_tab == 0 {
+                app.cli_preserved.tab0_sort = None;
+            }
             app.needs_process_update = true;
         }
 
@@ -523,7 +526,12 @@ fn handle_search_keys(app: &mut App, key: KeyEvent) -> bool {
             app.search_string.clear();
             app.apply_search();
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.modifiers.contains(KeyModifiers::ALT)) =>
+        {
             app.input_char(c);
             app.apply_search();
         }
@@ -582,7 +590,12 @@ fn handle_filter_keys(app: &mut App, key: KeyEvent) -> bool {
             app.clear_filter();
             app.needs_process_update = true;
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.modifiers.contains(KeyModifiers::ALT)) =>
+        {
             app.input_char(c);
             // Live filter - update filter string and compiled matcher
             if let Some((buf, _)) = app.dialog.input_buffer() {
@@ -747,6 +760,7 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
             };
             match item {
                 SetupItem::RefreshRate => {
+                    app.cli_preserved.refresh_rate_ms = None;
                     // Cycle refresh rate: 100 -> 250 -> 500 -> 1000 -> 1500 -> 2000 -> 5000 -> 100
                     app.config.refresh_rate_ms = match app.config.refresh_rate_ms {
                         100 => 250,
@@ -812,6 +826,8 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
                     app.mark_config_dirty();
                 }
                 SetupItem::HighlightNewProcesses => {
+                    app.cli_preserved.highlight_new_processes = None;
+                    app.cli_preserved.highlight_duration_ms = None;
                     app.config.highlight_new_processes = !app.config.highlight_new_processes;
                     app.mark_config_dirty();
                 }
@@ -827,6 +843,7 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
                     app.mark_config_dirty();
                 }
                 SetupItem::TreeView => {
+                    app.cli_preserved.tree_view_default = None;
                     app.toggle_tree_view();
                     app.config.tree_view_default = app.tree_view;
                     app.mark_config_dirty();
@@ -860,10 +877,12 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
             let mut changed = false;
             match SetupEntry::ALL.get(selected) {
                 Some(SetupEntry::Item(SetupItem::AutoUpdate)) => {
+                    app.cli_preserved.auto_update = None;
                     app.config.auto_update = !app.config.auto_update;
                     changed = true;
                 }
                 Some(SetupEntry::Item(SetupItem::MouseEnabled)) => {
+                    app.cli_preserved.mouse_enabled = None;
                     app.config.mouse_enabled = !app.config.mouse_enabled;
                     changed = true;
                 }
@@ -873,6 +892,7 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
                     changed = true;
                 }
                 Some(SetupEntry::Item(SetupItem::RefreshRate)) => {
+                    app.cli_preserved.refresh_rate_ms = None;
                     app.config.refresh_rate_ms = if forward {
                         match app.config.refresh_rate_ms {
                             100 => 250,
@@ -1105,6 +1125,7 @@ fn handle_color_scheme_keys(app: &mut App, key: KeyEvent) -> bool {
             if let DialogState::ColorScheme { index } = app.dialog
                 && let Some(scheme) = schemes.get(index)
             {
+                app.cli_preserved.color_scheme = None;
                 app.config.color_scheme = *scheme;
                 app.update_theme();
                 app.mark_config_dirty();
@@ -1663,21 +1684,16 @@ fn handle_element_action(app: &mut App, x: u16, y: u16, action: crate::app::UIAc
                 app.mark_config_dirty();
             }
 
-            // Column header clicks - sort
-            (UIElement::ColumnHeader(col), UIAction::Click) => {
-                if app.sort_column == *col {
-                    app.sort_ascending = !app.sort_ascending;
-                } else {
-                    app.sort_column = *col;
-                    app.sort_ascending = false;
-                }
-                app.needs_process_update = true;
+            // Column header clicks - sort (respecting default_ascending and double-clicks)
+            (UIElement::ColumnHeader(col), UIAction::Click | UIAction::DoubleClick) => {
+                app.set_sort_column(*col);
             }
 
             // Process row single click - select
             (UIElement::ProcessRow { index, .. }, UIAction::Click) => {
                 let actual_index = app.scroll_offset + index;
                 if actual_index < app.displayed_len() {
+                    app.follow_pid = None;
                     app.selected_index = actual_index;
                 }
             }
@@ -1686,6 +1702,7 @@ fn handle_element_action(app: &mut App, x: u16, y: u16, action: crate::app::UIAc
             (UIElement::ProcessRow { index, pid: _ }, UIAction::DoubleClick) => {
                 let actual_index = app.scroll_offset + index;
                 if actual_index < app.displayed_len() {
+                    app.follow_pid = None;
                     app.selected_index = actual_index;
                     if app.tree_view {
                         // In tree mode, double-click toggles tag for entire branch
@@ -1720,7 +1737,7 @@ fn handle_element_action(app: &mut App, x: u16, y: u16, action: crate::app::UIAc
             }
 
             // Screen tab click - switch tab
-            (UIElement::ScreenTab(tab_index), UIAction::Click) => {
+            (UIElement::ScreenTab(tab_index), UIAction::Click | UIAction::DoubleClick) => {
                 if *tab_index != app.active_tab {
                     // Save current tab state
                     if let Some(tab) = app.screen_tabs.get_mut(app.active_tab) {
