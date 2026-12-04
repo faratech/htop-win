@@ -652,6 +652,27 @@ pub fn enrich_processes(processes: &mut [ProcessInfo], fetch_exe_path: bool) {
     );
 }
 
+/// Set once `GetProcessInformation(ProcessPowerThrottling)` returns
+/// `ERROR_INVALID_PARAMETER` (0x80070057), which occurs on Windows 10 and
+/// Windows Server 2019/2022 (builds < 22000) where reading EcoQoS state is
+/// unsupported even though setting it may succeed.
+#[cfg(windows)]
+static EFFICIENCY_READ_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the running OS supports reading Efficiency Mode (EcoQoS) state via
+/// `GetProcessInformation(ProcessPowerThrottling)`.
+pub fn efficiency_read_supported() -> bool {
+    #[cfg(windows)]
+    {
+        !EFFICIENCY_READ_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Whether a cached efficiency-mode reading is still within its TTL.
 #[cfg(windows)]
 fn cached_efficiency_fresh(
@@ -704,7 +725,9 @@ impl QueryNeeds {
             arch: requirements.arch && entry.and_then(|e| e.arch).is_none(),
             elevation: requirements.elevation && entry.and_then(|e| e.is_elevated).is_none(),
             user: requirements.user && entry.is_none_or(|e| e.user.is_none()),
-            efficiency: requirements.efficiency && !cached_efficiency_fresh(entry, now),
+            efficiency: requirements.efficiency
+                && efficiency_read_supported()
+                && !cached_efficiency_fresh(entry, now),
             exe_path: requirements.exe_path
                 && entry
                     .and_then(|e| e.exe_path.as_deref())
@@ -968,10 +991,10 @@ fn query_process_metadata_indices(
                 (String::new(), cached_command_line)
             };
 
-            // Use cached efficiency mode or query if stale
+            // Use cached efficiency mode or query if stale (and OS supports reading it)
             let (efficiency_mode, efficiency_fresh) = if let Some(mode) = cached_efficiency_mode {
                 (mode, false)
-            } else if !requirements.efficiency {
+            } else if !requirements.efficiency || !efficiency_read_supported() {
                 (p.efficiency_mode, false)
             } else if let Some(h) = handle {
                 unsafe {
@@ -985,20 +1008,26 @@ fn query_process_metadata_indices(
                         &mut throttle_state as *mut _ as *mut _,
                         std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
                     );
-                    if result.is_ok() {
-                        (
+                    match result {
+                        Ok(()) => (
                             (throttle_state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
                                 != 0
                                 && (throttle_state.ControlMask
                                     & PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
                                     != 0,
                             true,
-                        )
-                    } else {
-                        // A query failure is unknown, not an authoritative
-                        // "disabled" result. Leave the cache stale so a later
-                        // refresh retries it.
-                        (p.efficiency_mode, false)
+                        ),
+                        Err(err) => {
+                            // ERROR_INVALID_PARAMETER (0x80070057) indicates the OS does
+                            // not implement ProcessPowerThrottling queries (Windows 10 /
+                            // Server 2019-2022, builds < 22000). Record the capability
+                            // once so we stop retrying on every tick.
+                            if err.code().0 as u32 == 0x8007_0057 {
+                                EFFICIENCY_READ_UNSUPPORTED
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            (p.efficiency_mode, false)
+                        }
                     }
                 }
             } else {
@@ -1133,7 +1162,7 @@ fn query_process_metadata_indices(
                 || (need_arch && !arch_fresh)
                 || (need_elevation && !elevation_fresh)
                 || (need_user && user.is_none())
-                || (need_efficiency && !efficiency_fresh);
+                || (need_efficiency && !efficiency_fresh && efficiency_read_supported());
 
             EnrichedProcessData {
                 identity,

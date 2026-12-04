@@ -39,13 +39,23 @@ fn cached_facts_reach_stale_rows_and_expired_facts_are_queried_again() {
     assert_eq!(stale.is_elevated, queried.is_elevated);
     assert_eq!(stale.efficiency_mode, queried.efficiency_mode);
 
-    // An expired efficiency reading is not served from cache: it is queried
-    // again and its timestamp refreshed.
+    // An expired efficiency reading is not served from cache: on OS builds that
+    // support querying ProcessPowerThrottling (Windows 11 / Server 2025+), it
+    // is queried again and its timestamp refreshed; on older builds (< 22000),
+    // the unsupported probe stops retries and leaves the TTL untouched.
     let expired = Instant::now() - Duration::from_secs(60);
     CACHE.update_batch(&[pid], |_, e| e.efficiency_updated = Some(expired));
     enrich_processes_for(std::slice::from_mut(&mut stale), requirements);
     let refreshed = CACHE.with_read(|cache| cache[&pid].efficiency_updated);
-    assert!(refreshed.is_some_and(|at| at > expired), "{refreshed:?}");
+    if htop_win::system::efficiency_read_supported() {
+        assert!(refreshed.is_some_and(|at| at > expired), "{refreshed:?}");
+    } else {
+        assert_eq!(
+            refreshed,
+            Some(expired),
+            "unsupported efficiency read must not refresh the TTL"
+        );
+    }
 }
 
 #[test]

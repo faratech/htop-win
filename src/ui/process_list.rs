@@ -836,7 +836,13 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     }, // Cyan for info
                 ),
                 SortColumn::Efficiency => {
-                    let s: &str = if proc.efficiency_mode { "🌿" } else { " " };
+                    let s: &str = if proc.efficiency_mode {
+                        "🌿"
+                    } else if !crate::system::efficiency_read_supported() {
+                        "-"
+                    } else {
+                        " "
+                    };
                     out.push(Span::styled(
                         s,
                         Style::default().fg(if is_selected {

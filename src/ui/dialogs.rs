@@ -733,7 +733,13 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
     // rows (not selectable, so they stay out of the scroll range and remain
     // visible even when the class list scrolls on short terminals).
     items.push(ListItem::new(Line::from("")));
-    let efficiency_status = if efficiency_mode { "ON 🌿" } else { "OFF" };
+    let efficiency_status = if efficiency_mode {
+        "ON 🌿"
+    } else if !crate::system::efficiency_read_supported() {
+        "Unknown (read unsupported on this OS)"
+    } else {
+        "OFF"
+    };
     items.push(ListItem::new(Line::from(vec![
         Span::styled("  [E] Efficiency Mode: ", Style::default().fg(theme.label)),
         Span::styled(
@@ -897,6 +903,8 @@ pub fn draw_process_info(frame: &mut Frame, app: &mut App) {
         };
         let efficiency_str = if proc.efficiency_mode {
             "Yes 🌿"
+        } else if !crate::system::efficiency_read_supported() {
+            "Unknown (unsupported on this OS)"
         } else {
             "No"
         };

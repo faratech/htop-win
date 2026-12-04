@@ -89,7 +89,8 @@ pub use process::{
     ProcessEnrichmentRequirements, ProcessIdentity, ProcessInfo, apply_cached_metadata,
     enable_debug_privilege, enrich_processes, enrich_processes_at, enrich_processes_for,
     get_process_affinity, get_process_exe_path, get_process_io_counters,
-    hydrate_processes_from_cache, kill_process, resume_process, set_efficiency_mode,
+    efficiency_read_supported, hydrate_processes_from_cache, kill_process, resume_process,
+    set_efficiency_mode,
     set_priority_class, set_process_affinity, suspend_process,
 };
 
