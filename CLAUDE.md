@@ -47,15 +47,17 @@ htop-win is a Windows htop clone with a custom TUI library. The codebase follows
 
 ### System Module (`system/`)
 
-- **`mod.rs`** - `SystemMetrics` struct aggregating all system data, refresh logic
-- **`cpu.rs`** - CPU per-core usage via PDH performance counters (`\Processor Information(group,n)`), covering every processor group
+- **`mod.rs`** - `SystemMetrics` struct aggregating all system data, refresh logic, Irix/Solaris CPU% scaling
+- **`cpu.rs`** - Per-core CPU usage and user/system/IRQ/DPC breakdown via `NtQuerySystemInformation(SystemProcessorPerformanceInformation)` (with `NtQuerySystemInformationEx` across all processor groups >64 cores)
+- **`d3dkmt.rs`** - GPU/NPU monitoring via D3DKMT statistics DDI, with viewport-scoped per-process queries, `D3DKMT_QUERYSTATISTICS_PROCESS` pre-filtering, verified handle caching, and 30s negative PPL caching
 - **`memory.rs`** - Memory/swap stats via Windows API, `format_bytes()` / `push_bytes()` helpers
-- **`cache.rs`** - Process data caching to reduce Windows API calls
-- **`process.rs`** - Process enumeration via `NtQuerySystemInformation`, Windows API calls for:
+- **`cache.rs`** - Unified process/exe-status/drive-letter caching and fused single-write-lock rate updates
+- **`native.rs`** - Process enumeration and inline `SYSTEM_THREAD_INFORMATION` state derivation (`R`/`S`/`T`/`Z`) via `NtQuerySystemInformation`
+- **`process.rs`** - Process metadata & control via Windows/NT APIs:
   - User lookup via process tokens (`get_process_owner`)
-  - Priority/nice via `GetPriorityClass`
-  - CPU time via `GetProcessTimes`
-  - Process termination via `TerminateProcess`
+  - Full command lines via `NtQueryInformationProcess(ProcessCommandLineInformation)`
+  - Priority/nice via `SetPriorityClass`, Efficiency Mode via `SetProcessInformation` (with Win10 fallback)
+  - Terminate (`TerminateProcess`), Suspend (`NtSuspendProcess`), Resume (`NtResumeProcess`)
   - Architecture detection via `IsWow64Process2`
 
 ### UI Module (`ui/`)
@@ -127,11 +129,11 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
 - Timed waits that pace work use `event_wait::DeadlineWait` (a high-resolution waitable timer).
   Never use a `Condvar` or millisecond timeout for them: on Windows those round up to the
   ~15.6 ms timer tick, so every collection would start late.
-- Startup: the collector's first collection (`SystemMetrics::refresh_initial`) skips the CPU counter
-  sample. PDH setup costs ~300-400 ms and its first sample reads zero anyway. `prime_cpu()` runs
-  right after the first snapshot is published, and the second sample follows 250 ms later, so real CPU%
-  arrives ~0.8 s after launch. Keep slow one-time setup off the path to the first frame; `--benchmark` reports
-  "First frame … after launch".
+- Startup: the collector's first collection (`SystemMetrics::refresh_initial`) skips initial CPU priming
+  and full D3DKMT adapter enumeration so the first frame renders immediately. `prime_cpu()` runs
+  right after the first snapshot is published (priming NT CPU counters and enumerating GPU/NPU adapters),
+  and the second sample follows 250 ms later. Keep slow one-time setup off the path to the first frame;
+  `--benchmark` reports "First frame … after launch".
 - Visible-row metadata: `enrich_viewport()` applies cached facts before the draw.
   `run_deferred_enrichment()` runs the Windows queries after the frame is out and requests a redraw.
 
@@ -188,6 +190,6 @@ Minimal dependency set for small binary size:
 5. **Notification**: Shows "Update vX.Y.Z downloaded. Restart to apply." in status bar
 6. **Apply on restart**: Before UI starts, `apply_pending_update()`:
    - Re-verifies the staged file (no network: revocation was checked at staging); deletes it if it fails
-   - Renames running `htop.exe` → `htop.exe.old` (Windows allows renaming running exe)
-   - Copies update → `htop.exe`
-   - Cleans up temp and backup files
+   - Copies directly from the verified `File` handle (`install_verified_file`) to a sibling temp file
+   - Renames running `htop.exe` → `.htop-win-old-{id}.exe` (unique name so a locked older instance never blocks a second update) and promotes the replacement
+   - Sweeps old temp and `.htop-win-old-*.exe` / legacy `.exe.old` backup files

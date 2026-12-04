@@ -2,7 +2,7 @@
 
 **A native Windows clone of [htop](https://htop.dev/), rebuilt from the ground up in Rust.**
 
-This project aims to provide the beloved Unix `htop` experience on Windows, focusing on performance, minimal binary size (~500KB), and zero-dependency implementation (no heavy frameworks like `ratatui` or `serde`).
+This project aims to provide the beloved Unix `htop` experience on Windows, focusing on performance, minimal binary size (~1 MB), and minimal dependencies (no heavy frameworks like `ratatui` or `serde`).
 
 ## Architecture
 
@@ -12,16 +12,18 @@ The codebase is structured into three main layers:
 *   **`main.rs`**: Entry point. Sets up the terminal, initializes the application, and runs the main event loop.
 *   **`app.rs`**: Central state management (`App` struct). Handles business logic like process sorting, tree view construction, and view mode switching.
 *   **`input.rs`**: Handles keyboard and mouse events, dispatching them to the appropriate handlers based on the current context.
-*   **`terminal.rs`**: **Custom TUI Library**. A minimal implementation replacing `ratatui` (~1700 lines). It handles layouting, double-buffered rendering (diff-based updates), and basic widgets (Block, Table, List).
+*   **`terminal.rs`**: **Custom TUI Library**. A minimal retained-mode implementation replacing `ratatui` (~4200 lines incl. tests). It handles layouting, row-keyed double-buffered rendering with run-batched diff updates, and basic widgets (Block, Paragraph, Table, List, Scrollbar).
 *   **`json.rs`**: Minimal JSON parser for reading configuration files, replacing `serde_json`.
 
 ### 2. System Backend (`src/system/`)
 Handles all interactions with the Windows OS.
 *   **`mod.rs`**: Aggregates system metrics.
-*   **`cpu.rs`**: Queries per-core CPU usage using `NtQuerySystemInformation`.
+*   **`cpu.rs`**: Queries per-core CPU usage and user/system/IRQ/DPC breakdown using `NtQuerySystemInformation(SystemProcessorPerformanceInformation)` across all processor groups (>64 cores).
+*   **`d3dkmt.rs`**: GPU and NPU monitoring via D3DKMT statistics DDI with viewport-scoped per-process queries and handle caching.
 *   **`memory.rs`**: Retrieves memory and swap usage.
-*   **`process.rs`**: Enumerates processes, handles process termination, priority changes, and user lookups.
-*   **`cache.rs`**: Caching mechanism to reduce the overhead of frequent Windows API calls.
+*   **`native.rs`**: Process enumeration and inline `SYSTEM_THREAD_INFORMATION` state derivation (`R`/`S`/`T`/`Z`).
+*   **`process.rs`**: Process metadata (`ProcessCommandLineInformation`, tokens, arch), priority, affinity, Efficiency Mode, Terminate, Suspend, and Resume.
+*   **`cache.rs`**: Unified process, exe-status, and drive-letter caching to minimize Windows API calls.
 
 ### 3. UI Frontend (`src/ui/`)
 Responsible for rendering the application state.
@@ -35,7 +37,7 @@ Responsible for rendering the application state.
 
 ### Key Design Decisions
 *   **Direct Windows API**: Uses `windows-rs` directly instead of cross-platform wrappers like `sysinfo` to ensure maximum performance and access to Windows-specific features (Efficiency Mode, Elevation status).
-*   **Size Optimization**: The release profile is heavily optimized (`opt-level = "z"`, `lto = true`, `strip = true`) to keep the binary under 500KB.
+*   **Size Optimization**: The release profile is heavily optimized (`opt-level = "s"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`) to keep the binary compact (~1 MB).
 *   **Custom TUI**: To avoid the bloat of standard TUI libraries, a custom minimal solution is used. It employs a double-buffer strategy where only changed cells are written to the terminal.
 
 ### Common Patterns
@@ -46,7 +48,7 @@ Responsible for rendering the application state.
 ## Building and Running
 
 ### Prerequisites
-*   Rust 1.100.0+ (2024 edition; pinned to 1.100.0 in `rust-toolchain.toml`)
+*   Rust 1.100.1+ (2024 edition; pinned to 1.100.1 in `rust-toolchain.toml`)
 *   Windows 10/11 environment (for running)
 
 ### Commands

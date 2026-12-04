@@ -25,7 +25,7 @@
 Windows Task Manager is fine, but power users deserve better. **htop-win** brings the beloved Unix htop experience to Windows with:
 
 - **Blazing fast performance** - Direct Windows API calls, no wrappers
-- **Small footprint** - ~930KB self-contained binary with minimal dependencies
+- **Small footprint** - ~1MB self-contained binary with minimal dependencies
 - **Full htop compatibility** - Same keyboard shortcuts you already know
 - **Windows-native features** - Efficiency Mode, CPU affinity, elevation detection
 - **GPU/NPU monitoring** - Task Manager parity via D3DKMT, auto-enabled when hardware exists
@@ -36,24 +36,25 @@ Windows Task Manager is fine, but power users deserve better. **htop-win** bring
 ## Features
 
 ### Real-time System Monitoring
-- Per-core CPU usage with color-coded gradient bars (green → yellow → red)
+- Per-core CPU usage with multi-segment bars (user, system, IRQ, DPC) supporting >64 logical processors across processor groups
+- Irix (`N × 100%`, default) and Solaris CPU% modes (`i` or Setup), plus optional 1-based CPU numbering
 - Memory and swap usage visualization
 - **GPU meter** - Total GPU utilization bar (shown automatically when a GPU is present)
 - **NPU meter** - NPU utilization bar (shown automatically on Copilot+ and AI PC hardware)
 - Network I/O rates (Rx/Tx)
 - Disk I/O rates (read/write)
 - Battery status and charge indicator
-- System uptime and task/thread counts
+- System uptime and live running/sleeping task & thread counts
 - Configurable meter modes: Bar, Text, Graph, or Hidden
 - Responsive header: scales gracefully from narrow to ultrawide terminals
 
 ### Interactive Process Management
-- **27 sortable columns**: PID, CPU%, MEM%, GPU%, NPU%, I/O rate, TIME+, Command, and more
+- **28 sortable columns**: PID, CPU%, MEM%, GPU%, NPU%, I/O rate, TIME+, Command, and more
 - **Screen tabs**: Switch between the Main view and the dedicated I/O tab
-- **Tree view**: Visualize parent-child process relationships with collapsible branches
-- **Search & Filter**: Find processes instantly with live search
+- **Tree view**: Visualize parent-child process relationships with collapsible branches (`+`/`-`/`Enter`)
+- **Search & Filter**: Find processes instantly with live search (`F3` jumps to next match) and full command-line horizontal scrolling (`←`/`→`)
 - **Process tagging**: Select multiple processes for batch operations
-- **Terminate processes**: Force terminate the selected process or tagged processes
+- **Terminate, suspend & resume**: Force terminate, suspend (`S`), or resume (`R`) the selected or tagged processes via `F9`
 - **Priority control**: Change process priority class (Idle → Realtime)
 - **CPU affinity**: Pin processes to specific CPU cores
 
@@ -156,14 +157,14 @@ replaced.
 git clone https://github.com/faratech/htop-win.git
 cd htop-win
 
-# Build optimized release (~930KB binary)
+# Build optimized release (~1MB binary)
 cargo build --release
 
 # Run
 .\target\release\htop-win.exe
 ```
 
-**Requirements**: Rust 1.100.0+ (2024 edition), Windows 10/11. The repository pins Rust 1.100.0 via `rust-toolchain.toml`.
+**Requirements**: Rust 1.100.1+ (2024 edition), Windows 10/11. The repository pins Rust 1.100.1 via `rust-toolchain.toml`.
 
 ---
 
@@ -175,9 +176,9 @@ htop-win [OPTIONS]
 Options:
   -d, --delay <MS>          Refresh rate in milliseconds [default: 1500]
   -u, --user <USER>         Show only processes from this user
-  -p, --pid <PID,...>       Show only these PIDs (comma-separated)
-  -s, --sort <COLUMN>       Sort by: pid, ppid, cpu/cpu%, mem/mem%/memory, time,
-                            command/cmd, user, threads/thr
+  -p, --pid <PID,...>       Show only these PIDs (comma-separated, repeatable)
+  -s, --sort, --sort-key <COLUMN>
+                            Sort by any of the 28 columns (pass `-s help` to list)
   -t, --tree                Start in tree view mode
   -F, --filter <STRING>     Initial filter string
   -H, --highlight-changes <SECS>
@@ -188,8 +189,8 @@ Options:
       --benchmark-iterations <N>
                             Run benchmark mode with N iterations
       --inefficient         Disable Efficiency Mode / EcoQoS
-      --no-color            Monochrome mode
-      --no-mouse            Disable mouse support
+  -C, --no-color            Monochrome mode
+  -M, --no-mouse            Disable mouse support
       --no-meters           Hide header meters
       --readonly            Disable process mutation operations
       --install             Install per-user to PATH (no administrator required)
@@ -238,36 +239,38 @@ htop --benchmark-iterations 50
 | `PgUp` / `PgDn` | Page up / down |
 | `Home` / `g` | Jump to first process |
 | `End` / `G` | Jump to last process |
+| `←` / `→` | Scroll `Command` column horizontally |
 | `Tab` / `Shift+Tab` | Switch screen tabs |
-| `1` / `2` | PID prefix search |
+| `0`–`9` | PID prefix search |
 
 ### Main Controls (Function Keys)
 
 | Key | Action |
 |-----|--------|
-| `F1` / `?` | Help screen |
+| `F1` / `?` / `h` | Help screen |
 | `F2` / `S` | Setup menu |
-| `F3` / `/` | Search processes |
+| `F3` / `/` | Search processes (`F3` jumps to next match when active) |
 | `F4` / `\` | Filter processes |
 | `F5` / `t` | Toggle tree view |
 | `F6` / `<` `>` | Change sort column |
 | `F7` / `]` | Raise priority (opens dialog one class higher, Enter to apply) |
 | `F8` / `[` | Lower priority (opens dialog one class lower, Enter to apply) |
-| `F9` | Force terminate process |
+| `F9` / `Ctrl+K` | Kill / Suspend (`S`) / Resume (`R`) process |
 | `F10` / `q` | Quit |
 
 ### Process Operations
 
 | Key | Action |
 |-----|--------|
-| `Enter` | View process details |
+| `Enter` | View process details (or expand/collapse parent in tree view) |
 | `Space` | Tag/untag process |
 | `c` | Tag process and all children |
 | `U` | Untag all processes |
 | `Ctrl+T` | Tag all with same name |
 | `Ctrl+A` | Toggle tag all visible |
-| `e` | Environment inspection unavailable |
-| `w` | Wrap executable path |
+| `E` | Toggle Efficiency Mode (EcoQoS) |
+| `e` | View process environment |
+| `w` | Wrap command line |
 | `a` | Set CPU affinity |
 | `F` | Toggle follow mode |
 
@@ -296,6 +299,7 @@ against PID reuse.
 | `H` | Toggle user threads |
 | `K` | Toggle kernel threads |
 | `Z` | Pause/resume updates |
+| `i` | Toggle Irix / Solaris CPU% mode |
 | `I` | Invert sort order |
 
 ### Quick Sort
@@ -325,6 +329,8 @@ htop-win saves settings to `%APPDATA%\htop-win\config\config.json`. Configure vi
   "cpu_meter_mode": "Bar",
   "memory_meter_mode": "Bar",
   "visible_columns": ["PID", "USER", "PRI", "CLASS", "THR", "VIRT", "RES", "SHR", "S", "CPU%", "MEM%", "TIME+", "Command"],
+  "irix_mode": true,
+  "count_cpus_from_one": false,
   "mouse_enabled": true,
   "confirm_kill": true
 }
@@ -360,8 +366,8 @@ Access via Setup (`F2`) → Color Scheme:
 | `VIRT` | Virtual memory | 8 |
 | `RES` | Resident (physical) memory | 8 |
 | `SHR` | Shared memory | 8 |
-| `S` | Status if known; `?` when Windows native process query does not expose htop-style state | 3 |
-| `CPU%` | CPU usage percentage | 6 |
+| `S` | Process state (`R` running, `S` sleeping, `T` suspended, `Z` zombie/exiting) | 3 |
+| `CPU%` | CPU usage percentage (Irix `N × 100%` by default; `i` toggles Solaris mode) | 6 |
 | `MEM%` | Memory usage percentage | 6 |
 | `GPU%` | GPU utilization % (max across all GPU engines) | 6 |
 | `GPU-MEM` | GPU committed memory across all adapters | 8 |
@@ -369,7 +375,7 @@ Access via Setup (`F2`) → Color Scheme:
 | `NPU-MEM` | NPU dedicated + shared memory | 8 |
 | `TIME+` | Cumulative CPU time | 10 |
 | `START` | Process start time | 8 |
-| `Command` | Executable path/name (no arguments) | Flexible |
+| `Command` | Full command line with arguments (scroll with `←`/`→`) | Flexible |
 | `ELEV` | Elevated/Admin status | 4 |
 | `ARCH` | Architecture (x86/x64/ARM64) | 5 |
 | `ECO` | Efficiency Mode status | 4 |
@@ -388,7 +394,7 @@ Access via Setup (`F2`) → Color Scheme:
 | `IO_RD` | Cumulative bytes read |
 | `IO_WR` | Cumulative bytes written |
 | `HNDL` | Open handle count |
-| `Command` | Executable path/name (no arguments) |
+| `Command` | Full command line with arguments (scroll with `←`/`→`) |
 
 ---
 
@@ -421,7 +427,7 @@ Minimal dependency set optimized for small binary size:
 
 htop-win is designed for efficiency:
 
-- **~930KB binary** - Minimal dependencies, LTO, size-optimized release profile
+- **~1MB binary** - Minimal dependencies, LTO, size-optimized release profile
 - **Buffered rendering** - One terminal flush per frame; 32-byte packed cells
 - **Smart caching & gating** - Subsystems collect only when their meters are visible
 - **Background data collection** - System metrics refresh off the UI thread; idle when paused
@@ -444,7 +450,7 @@ htop-win is designed for efficiency:
 | I/O per-process | Yes | No | Yes |
 | Custom columns | Yes | Limited | Yes |
 | Color themes | 8 themes | No | No |
-| Binary size | ~930KB | N/A | ~2MB |
+| Binary size | ~1MB | N/A | ~2MB |
 | Auto-update | Yes | N/A | No |
 
 ---
