@@ -18,14 +18,14 @@ use super::process::{ProcessIdentity, open_verified_process_query};
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTERINFO, D3DKMT_ADAPTERREGISTRYINFO, D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER,
     D3DKMT_ENUMADAPTERS2, D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS,
-    D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE,
+    D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_PROCESS,
     D3DKMT_QUERYSTATISTICS_PROCESS_NODE, D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT,
     D3DKMT_QUERYSTATISTICS_QUERY_NODE, D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT,
     D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMTCloseAdapter, D3DKMTEnumAdapters2,
     D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, KMTQAITYPE_ADAPTERREGISTRYINFO,
     KMTQAITYPE_ADAPTERTYPE,
 };
-use windows::Win32::Foundation::{CloseHandle, LUID};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 
 /// System-wide adapter snapshot stored in `SystemMetrics` (cheap to clone).
 #[derive(Clone, Default)]
@@ -123,6 +123,9 @@ struct AdapterState {
     /// (gpu, npu) gates last seen by process_stats; a change invalidates the
     /// flattened baselines (a disabled class keeps stale RunningTime values)
     prev_proc_gates: (bool, bool),
+    /// Pinned GPU selection last seen by process_stats; a change resets baselines
+    /// so re-enabling a previously skipped GPU does not produce a multi-minute spike.
+    prev_gpu_selection: Option<String>,
     /// Sorted LUIDs of every adapter seen at the last (re-)detection; compared
     /// against fresh enumerations to spot topology changes (driver installs,
     /// removals) that never fail an existing statistics query
@@ -137,6 +140,10 @@ struct AdapterState {
     /// statistics failure so adapter presence (meters, hardware-aware default
     /// columns) doesn't flicker off while re-enumeration happens
     last_snapshot: AdapterSnapshot,
+    /// Monotonic counter incremented whenever `adapters` is rebuilt, so an
+    /// unlocked per-process sweep never writes stale baseline lengths back
+    /// over a newer adapter layout.
+    generation: u64,
     /// Earliest instant a FAILURE-driven re-enumeration may run (a sick
     /// adapter must not force a full detection storm every tick). Topology-
     /// driven re-enumerations leave this None and run immediately.
@@ -151,11 +158,13 @@ struct ProcAdapterDesc {
     luid: LUID,
     node_count: u32,
     segment_count: u32,
+    selected_gpu: bool,
 }
 
 /// Delta baselines checked out of `ADAPTER_STATE` for one per-process pass:
 /// mutated lock-free during the sweep, then moved back under the lock.
 struct ProcSweepState {
+    generation: u64,
     adapters: Vec<ProcAdapterDesc>,
     /// (pid, create time) -> previous RunningTime per node, flattened across
     /// adapters in enumeration order; unavailable nodes use UNPRIMED_NODE_RUNNING.
@@ -201,6 +210,11 @@ static ADAPTER_STATE: Mutex<Option<AdapterState>> = Mutex::new(None);
 /// is off unless shown.
 static GPU_PROCESS_STATS_ENABLED: AtomicBool = AtomicBool::new(false);
 static NPU_PROCESS_STATS_ENABLED: AtomicBool = AtomicBool::new(false);
+/// True when sorting by a GPU/NPU column (requires querying all processes);
+/// false when only visible viewport rows need GPU/NPU stats (~10x fewer syscalls).
+static GPU_FULL_SWEEP: AtomicBool = AtomicBool::new(false);
+/// Visible viewport `(pid, create_time_100ns)` targets pushed from the UI thread.
+static VIEWPORT_PIDS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 pub fn set_gpu_process_stats_enabled(enabled: bool) {
     GPU_PROCESS_STATS_ENABLED.store(enabled, Ordering::Relaxed);
@@ -208,6 +222,51 @@ pub fn set_gpu_process_stats_enabled(enabled: bool) {
 
 pub fn set_npu_process_stats_enabled(enabled: bool) {
     NPU_PROCESS_STATS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn set_gpu_full_sweep(full: bool) {
+    GPU_FULL_SWEEP.store(full, Ordering::Relaxed);
+}
+
+pub fn gpu_full_sweep_enabled() -> bool {
+    GPU_FULL_SWEEP.load(Ordering::Relaxed)
+}
+
+pub fn set_gpu_viewport_pids(pids: Vec<(u32, u64)>) {
+    *VIEWPORT_PIDS.lock().unwrap() = pids;
+}
+
+pub fn copy_gpu_viewport_pids(out: &mut Vec<(u32, u64)>) {
+    out.clear();
+    let guard = VIEWPORT_PIDS.lock().unwrap();
+    out.extend_from_slice(&guard);
+}
+
+/// Cached process handle on the collector thread: avoids `OpenProcess` +
+/// `GetProcessTimes` + `CloseHandle` every tick for live processes, and
+/// negatively caches protected/PPL processes for 30s.
+enum CachedProcHandle {
+    Open(HANDLE),
+    Denied(Instant),
+}
+
+impl Drop for CachedProcHandle {
+    fn drop(&mut self) {
+        if let Self::Open(h) = *self {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+const DENIED_HANDLE_TTL: Duration = Duration::from_secs(30);
+
+thread_local! {
+    static HANDLE_CACHE: std::cell::RefCell<HashMap<(u32, u64), CachedProcHandle>> =
+        std::cell::RefCell::new(HashMap::new());
+    static CURRENT_KEYS_SCRATCH: std::cell::RefCell<HashSet<(u32, u64)>> =
+        std::cell::RefCell::new(HashSet::new());
 }
 
 /// User's pinned GPU adapter (by name). None = auto-select the card with the
@@ -278,7 +337,7 @@ fn running_time_to_percent(prev: i64, cur: i64, wall_elapsed_secs: f64) -> f32 {
     if wall_elapsed_secs <= 0.0 {
         return 0.0;
     }
-    let delta = (cur - prev).max(0) as f64;
+    let delta = cur.saturating_sub(prev).max(0) as f64;
     ((delta / 10_000_000.0) / wall_elapsed_secs * 100.0).clamp(0.0, 100.0) as f32
 }
 
@@ -324,26 +383,30 @@ unsafe fn query_statistics(query: &mut D3DKMT_QUERYSTATISTICS) -> bool {
 /// handle is retained).
 fn for_each_enumerated_adapter(mut f: impl FnMut(&D3DKMT_ADAPTERINFO)) {
     unsafe {
-        // First call with a null buffer returns the adapter count.
-        let mut enum2 = D3DKMT_ENUMADAPTERS2::default();
-        if D3DKMTEnumAdapters2(&mut enum2).is_err() || enum2.NumAdapters == 0 {
-            return;
-        }
-        let mut infos: Vec<D3DKMT_ADAPTERINFO> =
-            vec![D3DKMT_ADAPTERINFO::default(); enum2.NumAdapters as usize];
-        enum2.pAdapters = infos.as_mut_ptr();
-        if D3DKMTEnumAdapters2(&mut enum2).is_err() {
-            return;
-        }
-
-        for info in &infos[..enum2.NumAdapters as usize] {
-            if info.hAdapter == 0 {
+        // Retry once if an adapter is hot-added between the count and fill queries.
+        for _ in 0..2 {
+            let mut enum2 = D3DKMT_ENUMADAPTERS2::default();
+            if D3DKMTEnumAdapters2(&mut enum2).is_err() || enum2.NumAdapters == 0 {
+                return;
+            }
+            let mut infos: Vec<D3DKMT_ADAPTERINFO> =
+                vec![D3DKMT_ADAPTERINFO::default(); enum2.NumAdapters as usize];
+            enum2.pAdapters = infos.as_mut_ptr();
+            if D3DKMTEnumAdapters2(&mut enum2).is_err() {
                 continue;
             }
-            f(info);
-            let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
-                hAdapter: info.hAdapter,
-            });
+
+            let count = (enum2.NumAdapters as usize).min(infos.len());
+            for info in &infos[..count] {
+                if info.hAdapter == 0 {
+                    continue;
+                }
+                f(info);
+                let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
+                    hAdapter: info.hAdapter,
+                });
+            }
+            return;
         }
     }
 }
@@ -580,11 +643,11 @@ fn aggregate_npus(per_adapter: &[(AdapterClass, AdapterMetrics)]) -> Option<Adap
     let mut extra = 0;
     for m in npus {
         info.utilization = info.utilization.max(m.utilization);
-        info.mem_used += m.mem_used;
-        info.mem_total += m.mem_total;
-        info.dedicated_used += m.dedicated_used;
-        info.dedicated_total += m.dedicated_total;
-        info.shared_used += m.shared_used;
+        info.mem_used = info.mem_used.saturating_add(m.mem_used);
+        info.mem_total = info.mem_total.saturating_add(m.mem_total);
+        info.dedicated_used = info.dedicated_used.saturating_add(m.dedicated_used);
+        info.dedicated_total = info.dedicated_total.saturating_add(m.dedicated_total);
+        info.shared_used = info.shared_used.saturating_add(m.shared_used);
         extra += 1;
     }
     if extra > 0 {
@@ -679,6 +742,7 @@ fn refresh_at_with(
     let reenumerate_now = !state.detected
         || (state.needs_reenumeration && state.next_reenumeration.is_none_or(|t| now >= t));
     if reenumerate_now {
+        state.generation = state.generation.wrapping_add(1);
         let old = std::mem::take(&mut state.adapters);
         // Flattened (LUID, node-count) sequence of the old adapter set: the
         // per-process baselines below are indexed by this layout.
@@ -796,14 +860,20 @@ pub fn process_stats(processes: &[(u32, u64)]) -> HashMap<u32, ProcAdapterStats>
         let npu_enabled = NPU_PROCESS_STATS_ENABLED.load(Ordering::Relaxed)
             && state.adapters.iter().any(|a| a.class == AdapterClass::Npu);
 
-        // Nodes of a disabled class keep stale RunningTime baselines, so any gate
-        // change restarts delta tracking from a clean first sample.
-        if (gpu_enabled, npu_enabled) != state.prev_proc_gates {
+        let selected_gpu_name = GPU_SELECTION.lock().unwrap().clone();
+
+        // Nodes of a disabled class or changed GPU selection keep stale RunningTime
+        // baselines, so any gate/selection change restarts delta tracking cleanly.
+        if (gpu_enabled, npu_enabled) != state.prev_proc_gates
+            || selected_gpu_name != state.prev_gpu_selection
+        {
             state.prev_proc_gates = (gpu_enabled, npu_enabled);
+            state.prev_gpu_selection = selected_gpu_name.clone();
             state.prev_proc_running.clear();
             state.last_proc_sample = None;
         }
         if !gpu_enabled && !npu_enabled {
+            HANDLE_CACHE.with(|c| c.borrow_mut().clear());
             return HashMap::new();
         }
 
@@ -813,6 +883,12 @@ pub fn process_stats(processes: &[(u32, u64)]) -> HashMap<u32, ProcAdapterStats>
             .map(|t| now.duration_since(t).as_secs_f64());
         state.last_proc_sample = Some(now);
 
+        let has_selected_gpu = selected_gpu_name.as_deref().is_some_and(|sel| {
+            state
+                .adapters
+                .iter()
+                .any(|a| a.class == AdapterClass::Gpu && a.name == sel)
+        });
         let adapters = state
             .adapters
             .iter()
@@ -821,10 +897,14 @@ pub fn process_stats(processes: &[(u32, u64)]) -> HashMap<u32, ProcAdapterStats>
                 luid: a.luid,
                 node_count: a.node_count,
                 segment_count: a.segment_count,
+                selected_gpu: !has_selected_gpu
+                    || a.class != AdapterClass::Gpu
+                    || selected_gpu_name.as_deref() == Some(a.name.as_str()),
             })
             .collect();
         (
             ProcSweepState {
+                generation: state.generation,
                 adapters,
                 // Checked out (not cloned): phase 3 moves the updated map back.
                 prev_proc_running: std::mem::take(&mut state.prev_proc_running),
@@ -839,111 +919,167 @@ pub fn process_stats(processes: &[(u32, u64)]) -> HashMap<u32, ProcAdapterStats>
     // indices stay stable regardless of which classes are queried.
     let total_nodes = total_node_slots(&sweep.adapters);
 
-    // Phase 2 (unlocked): open a handle per process and run its statistics
-    // queries against the checked-out state.
+    // Phase 2 (unlocked): reuse cached verified handles per process (and skip
+    // negatively-cached protected/PPL PIDs) and run statistics queries against
+    // the checked-out state.
     let mut result = HashMap::with_capacity(processes.len());
-    let mut current_keys = HashSet::with_capacity(processes.len());
-    for &(pid, create_time) in processes {
-        let key = (pid, create_time);
-        // Idle and System pseudo-processes can't be opened.
-        if pid == 0 || pid == 4 {
-            continue;
-        }
-        let Some(handle) = open_verified_process_query(ProcessIdentity {
-            pid,
-            create_time_100ns: create_time,
-        }) else {
-            continue;
-        };
-
-        // A node seen for the first time only sets its baseline (reports 0%).
-        let prev = sweep
-            .prev_proc_running
-            .entry(key)
-            .or_insert_with(|| vec![UNPRIMED_NODE_RUNNING; total_nodes]);
-
-        let mut entry = ProcAdapterStats::default();
-        let mut node_index = 0;
-        let mut sampled_running_time = false;
-        for adapter in sweep.adapters.iter() {
-            let class_enabled = match adapter.class {
-                AdapterClass::Gpu => gpu_enabled,
-                AdapterClass::Npu => npu_enabled,
-            };
-            if !class_enabled {
-                node_index += adapter.node_count as usize;
-                continue;
-            }
-            for node_id in 0..adapter.node_count {
-                let mut stats = D3DKMT_QUERYSTATISTICS {
-                    Type: D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
-                    AdapterLuid: adapter.luid,
-                    hProcess: handle,
-                    ..Default::default()
-                };
-                stats.Anonymous.QueryProcessNode =
-                    D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: node_id };
-                // Failures here are per-process (exited, no adapter reference).
-                // Invalidate only that node so a later recovery re-primes it,
-                // while other nodes keep producing their normal deltas.
-                let running = if unsafe { query_statistics(&mut stats) } {
-                    Some(unsafe { stats.QueryResult.ProcessNodeInformation.RunningTime })
-                } else {
-                    None
-                };
-                sampled_running_time |= running.is_some();
-                let pct = sample_process_node(&mut prev[node_index], running, elapsed);
-                match adapter.class {
-                    AdapterClass::Gpu => entry.gpu_percent = entry.gpu_percent.max(pct),
-                    AdapterClass::Npu => entry.npu_percent = entry.npu_percent.max(pct),
+    let now = Instant::now();
+    CURRENT_KEYS_SCRATCH.with(|keys_cell| {
+        let mut current_keys = keys_cell.borrow_mut();
+        current_keys.clear();
+        HANDLE_CACHE.with(|cache_cell| {
+            let mut handle_cache = cache_cell.borrow_mut();
+            for &(pid, create_time) in processes {
+                let key = (pid, create_time);
+                // Idle and System pseudo-processes can't be opened.
+                if pid == 0 || pid == 4 {
+                    continue;
                 }
-                node_index += 1;
-            }
-            for segment_id in 0..adapter.segment_count {
-                let mut stats = D3DKMT_QUERYSTATISTICS {
-                    Type: D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT,
-                    AdapterLuid: adapter.luid,
-                    hProcess: handle,
-                    ..Default::default()
-                };
-                stats.Anonymous.QueryProcessSegment = D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT {
-                    SegmentId: segment_id,
-                };
-                if unsafe { query_statistics(&mut stats) } {
-                    let committed =
-                        unsafe { stats.QueryResult.ProcessSegmentInformation.BytesCommitted };
-                    // Treat the u64::MAX "no limit" sentinel as 0 and saturate so
-                    // a quirky driver can't overflow the per-process total.
-                    let committed = if committed == u64::MAX { 0 } else { committed };
-                    match adapter.class {
-                        AdapterClass::Gpu => {
-                            entry.gpu_memory = entry.gpu_memory.saturating_add(committed)
+                let handle = match handle_cache.get(&key) {
+                    Some(CachedProcHandle::Open(h)) => *h,
+                    Some(CachedProcHandle::Denied(ts))
+                        if now.saturating_duration_since(*ts) < DENIED_HANDLE_TTL =>
+                    {
+                        continue;
+                    }
+                    _ => match open_verified_process_query(ProcessIdentity {
+                        pid,
+                        create_time_100ns: create_time,
+                    }) {
+                        Some(h) => {
+                            handle_cache.insert(key, CachedProcHandle::Open(h));
+                            h
                         }
-                        AdapterClass::Npu => {
-                            entry.npu_memory = entry.npu_memory.saturating_add(committed)
+                        None => {
+                            handle_cache.insert(key, CachedProcHandle::Denied(now));
+                            continue;
+                        }
+                    },
+                };
+
+                // A node seen for the first time only sets its baseline (reports 0%).
+                let prev = sweep
+                    .prev_proc_running
+                    .entry(key)
+                    .or_insert_with(|| vec![UNPRIMED_NODE_RUNNING; total_nodes]);
+                if prev.len() != total_nodes {
+                    prev.resize(total_nodes, UNPRIMED_NODE_RUNNING);
+                }
+
+                let mut entry = ProcAdapterStats::default();
+                let mut node_index = 0;
+                let mut sampled_running_time = false;
+                for adapter in sweep.adapters.iter() {
+                    let class_enabled = match adapter.class {
+                        AdapterClass::Gpu => gpu_enabled && adapter.selected_gpu,
+                        AdapterClass::Npu => npu_enabled,
+                    };
+                    if !class_enabled {
+                        for slot in &mut prev[node_index..node_index + adapter.node_count as usize]
+                        {
+                            *slot = UNPRIMED_NODE_RUNNING;
+                        }
+                        node_index += adapter.node_count as usize;
+                        continue;
+                    }
+                    // Fast pre-filter: check once whether this process has any D3D
+                    // reference on this adapter. ~90% of processes do not, skipping
+                    // all per-node and per-segment syscalls for this adapter.
+                    let mut proc_check = D3DKMT_QUERYSTATISTICS {
+                        Type: D3DKMT_QUERYSTATISTICS_PROCESS,
+                        AdapterLuid: adapter.luid,
+                        hProcess: handle,
+                        ..Default::default()
+                    };
+                    if !unsafe { query_statistics(&mut proc_check) } {
+                        for slot in &mut prev[node_index..node_index + adapter.node_count as usize]
+                        {
+                            *slot = UNPRIMED_NODE_RUNNING;
+                        }
+                        node_index += adapter.node_count as usize;
+                        continue;
+                    }
+                    for node_id in 0..adapter.node_count {
+                        let mut stats = D3DKMT_QUERYSTATISTICS {
+                            Type: D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+                            AdapterLuid: adapter.luid,
+                            hProcess: handle,
+                            ..Default::default()
+                        };
+                        stats.Anonymous.QueryProcessNode =
+                            D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: node_id };
+                        // Failures here are per-process (exited, no adapter reference).
+                        // Invalidate only that node so a later recovery re-primes it,
+                        // while other nodes keep producing their normal deltas.
+                        let running = if unsafe { query_statistics(&mut stats) } {
+                            Some(unsafe { stats.QueryResult.ProcessNodeInformation.RunningTime })
+                        } else {
+                            None
+                        };
+                        sampled_running_time |= running.is_some();
+                        let pct = sample_process_node(&mut prev[node_index], running, elapsed);
+                        match adapter.class {
+                            AdapterClass::Gpu => entry.gpu_percent = entry.gpu_percent.max(pct),
+                            AdapterClass::Npu => entry.npu_percent = entry.npu_percent.max(pct),
+                        }
+                        node_index += 1;
+                    }
+                    for segment_id in 0..adapter.segment_count {
+                        let mut stats = D3DKMT_QUERYSTATISTICS {
+                            Type: D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT,
+                            AdapterLuid: adapter.luid,
+                            hProcess: handle,
+                            ..Default::default()
+                        };
+                        stats.Anonymous.QueryProcessSegment =
+                            D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT {
+                                SegmentId: segment_id,
+                            };
+                        if unsafe { query_statistics(&mut stats) } {
+                            let committed = unsafe {
+                                stats.QueryResult.ProcessSegmentInformation.BytesCommitted
+                            };
+                            // Treat the u64::MAX "no limit" sentinel as 0 and saturate so
+                            // a quirky driver can't overflow the per-process total.
+                            let committed = if committed == u64::MAX { 0 } else { committed };
+                            match adapter.class {
+                                AdapterClass::Gpu => {
+                                    entry.gpu_memory = entry.gpu_memory.saturating_add(committed)
+                                }
+                                AdapterClass::Npu => {
+                                    entry.npu_memory = entry.npu_memory.saturating_add(committed)
+                                }
+                            }
                         }
                     }
                 }
+                if sampled_running_time {
+                    current_keys.insert(key);
+                }
+                result.insert(pid, entry);
             }
-        }
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        if sampled_running_time {
-            current_keys.insert(key);
-        }
-        result.insert(pid, entry);
-    }
 
-    // Prune baselines for PIDs that died or could no longer be opened.
-    sweep
-        .prev_proc_running
-        .retain(|key, _| current_keys.contains(key));
+            // Prune baselines and close cached handles for any PIDs no longer in
+            // this sweep immediately so exited processes never retain zombie EPROCESS objects.
+            sweep
+                .prev_proc_running
+                .retain(|key, _| current_keys.contains(key));
+            let active_set: HashSet<(u32, u64)> = processes.iter().copied().collect();
+            handle_cache.retain(|key, val| match val {
+                CachedProcHandle::Open(_) => active_set.contains(key),
+                CachedProcHandle::Denied(ts) => {
+                    active_set.contains(key)
+                        && now.saturating_duration_since(*ts) < DENIED_HANDLE_TTL
+                }
+            });
+        });
+    });
 
-    // Phase 3 (locked): move the updated baselines back. The state cannot have
-    // been recreated or re-laid-out meanwhile: only refresh() (same collector
-    // thread) writes it, and it is sequenced before/after this call.
-    if let Some(state) = ADAPTER_STATE.lock().unwrap().as_mut() {
+    // Phase 3 (locked): move the updated baselines back only if the adapter
+    // layout generation hasn't changed meanwhile (e.g. concurrent refresh).
+    if let Some(state) = ADAPTER_STATE.lock().unwrap().as_mut()
+        && state.generation == sweep.generation
+    {
         state.prev_proc_running = sweep.prev_proc_running;
     }
 
@@ -1526,6 +1662,7 @@ mod tests {
             },
             node_count: nodes,
             segment_count: 1,
+            selected_gpu: true,
         }
     }
 

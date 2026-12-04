@@ -38,7 +38,7 @@ use windows::Win32::System::Threading::{
     REALTIME_PRIORITY_CLASS, SetPriorityClass, TerminateProcess,
 };
 #[cfg(windows)]
-use windows::core::{HRESULT, PWSTR};
+use windows::core::PWSTR;
 
 /// Enable SeDebugPrivilege to access process information for service accounts
 /// This allows reading tokens for NETWORK SERVICE, LOCAL SERVICE, etc.
@@ -113,29 +113,35 @@ const NETWORK_SERVICE_UTF16: [u16; 15] = [
     0x4E, 0x45, 0x54, 0x57, 0x4F, 0x52, 0x4B, 0x20, 0x53, 0x45, 0x52, 0x56, 0x49, 0x43, 0x45,
 ]; // "NETWORK SERVICE"
 
-// Pre-allocated static strings for common usernames
+// Pre-allocated shared Arc<str> instances for common usernames so every
+// process owned by SYSTEM / LOCAL SERVICE / NETWORK SERVICE bumps a refcount
+// instead of allocating a new heap Arc<str> on every refresh.
 #[cfg(windows)]
-static SYSTEM_STR: &str = "SYSTEM";
+static SYSTEM_ARC: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("SYSTEM"));
 #[cfg(windows)]
-static LOCAL_SERVICE_STR: &str = "LOCAL SERVICE";
+static LOCAL_SERVICE_ARC: std::sync::LazyLock<Arc<str>> =
+    std::sync::LazyLock::new(|| Arc::from("LOCAL SERVICE"));
 #[cfg(windows)]
-static NETWORK_SERVICE_STR: &str = "NETWORK SERVICE";
+static NETWORK_SERVICE_ARC: std::sync::LazyLock<Arc<str>> =
+    std::sync::LazyLock::new(|| Arc::from("NETWORK SERVICE"));
+#[cfg(windows)]
+static DASH_ARC: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("-"));
+#[cfg(windows)]
+static EMPTY_ARC: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
 
-/// Intern a username from UTF-16, avoiding conversion for common names
+/// Intern a username from UTF-16, avoiding conversion and allocation for common names
 #[cfg(windows)]
 #[inline]
 fn intern_username_utf16(name: &[u16]) -> Arc<str> {
-    // Fast path: check against known common usernames (avoids UTF-16 conversion)
     if name == SYSTEM_UTF16 {
-        return Arc::from(SYSTEM_STR);
+        return Arc::clone(&SYSTEM_ARC);
     }
     if name == LOCAL_SERVICE_UTF16 {
-        return Arc::from(LOCAL_SERVICE_STR);
+        return Arc::clone(&LOCAL_SERVICE_ARC);
     }
     if name == NETWORK_SERVICE_UTF16 {
-        return Arc::from(NETWORK_SERVICE_STR);
+        return Arc::clone(&NETWORK_SERVICE_ARC);
     }
-    // Fallback: convert from UTF-16
     Arc::from(String::from_utf16_lossy(name))
 }
 
@@ -313,14 +319,16 @@ fn open_verified_process(
 // Helper functions to reduce code duplication
 // ============================================================================
 
-/// Open a process handle with fallback from full to limited query access
+/// Open a process handle preferring PROCESS_QUERY_LIMITED_INFORMATION first
+/// (succeeds for far more processes in a single syscall; every metadata query
+/// we run works with limited query access on Vista+).
 #[cfg(windows)]
 #[inline]
 fn open_process_query(pid: u32) -> Option<HANDLE> {
     unsafe {
-        match OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(h) if !h.is_invalid() => Some(h),
-            _ => match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            _ => match OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) {
                 Ok(h) if !h.is_invalid() => Some(h),
                 _ => None,
             },
@@ -373,8 +381,7 @@ fn query_exe_path_with(
                 // QueryFullProcessImageNameW only defines the output length on
                 // success. An undersized buffer can leave `size` unchanged, so
                 // grow geometrically instead of treating it as a required size.
-                if err.code() != HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
-                    || capacity == MAX_CAPACITY
+                if err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() || capacity == MAX_CAPACITY
                 {
                     return String::new();
                 }
@@ -382,6 +389,67 @@ fn query_exe_path_with(
             }
         }
     }
+}
+
+/// Query the full process command line (executable + arguments) using
+/// `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`, which
+/// succeeds on Windows 8.1+ with only `PROCESS_QUERY_LIMITED_INFORMATION`.
+#[cfg(windows)]
+fn query_command_line(handle: HANDLE) -> Option<Arc<str>> {
+    use windows::Win32::Foundation::UNICODE_STRING;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut std::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const MAX_CMDLINE_BYTES: usize = 65_536;
+
+    let mut buf: Vec<u64> = vec![0u64; 512 / 8];
+    for _ in 0..2 {
+        let mut ret_len = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<u64>()) as u32,
+                &mut ret_len,
+            )
+        };
+        if status >= 0 {
+            if (buf.len() * std::mem::size_of::<u64>()) < std::mem::size_of::<UNICODE_STRING>() {
+                return None;
+            }
+            let us = unsafe { &*(buf.as_ptr() as *const UNICODE_STRING) };
+            if us.Length == 0 || us.Buffer.is_null() {
+                return None;
+            }
+            let units = (us.Length / 2) as usize;
+            let slice = unsafe { std::slice::from_raw_parts(us.Buffer.0, units) };
+            let cmd = String::from_utf16_lossy(slice);
+            let trimmed = cmd.trim();
+            return (!trimmed.is_empty()).then(|| Arc::from(trimmed));
+        }
+        // STATUS_INFO_LENGTH_MISMATCH (0xC0000004) or STATUS_BUFFER_TOO_SMALL (0xC0000023)
+        let code = status as u32;
+        if (code == 0xC000_0004 || code == 0xC000_0023)
+            && ret_len > 0
+            && (ret_len as usize) <= MAX_CMDLINE_BYTES
+        {
+            buf.resize((ret_len as usize).div_ceil(8), 0);
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 /// Next `(name_capacity, domain_capacity)` in TCHARs for a retried
@@ -423,7 +491,7 @@ fn get_user_from_token(token_handle: HANDLE) -> Option<Arc<str>> {
         let mut token_info_len: u32 = 0;
         let _ = GetTokenInformation(token_handle, TokenUser, None, 0, &mut token_info_len);
 
-        if token_info_len == 0 {
+        if (token_info_len as usize) < std::mem::size_of::<TOKEN_USER>() {
             return None;
         }
 
@@ -438,6 +506,7 @@ fn get_user_from_token(token_handle: HANDLE) -> Option<Arc<str>> {
             &mut token_info_len,
         )
         .is_err()
+            || (token_info_len as usize) < std::mem::size_of::<TOKEN_USER>()
         {
             return None;
         }
@@ -473,7 +542,7 @@ fn get_user_from_token(token_handle: HANDLE) -> Option<Arc<str>> {
                     return Some(intern_username_utf16(&name[..name_len as usize]));
                 }
                 Err(err) => {
-                    if err.code() != HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+                    if err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
                         return None;
                     }
                     // Capacities only ever grow here and are clamped by
@@ -566,6 +635,7 @@ struct EnrichedProcessData {
     arch: ProcessArch,
     user: Option<Arc<str>>,
     exe_path: String,
+    command_line: Option<Arc<str>>,
 }
 
 /// Enrich processes with data not available from NtQuerySystemInformation
@@ -696,7 +766,7 @@ pub fn apply_cached_metadata(
 }
 
 /// [`enrich_processes_for`] over `rows` (indices into `processes`): apply
-/// cached facts and query what the cache lacks.
+/// cached facts and query what the cache lacks in a single batched pass.
 #[cfg(windows)]
 pub fn enrich_processes_at(
     processes: &mut [ProcessInfo],
@@ -704,8 +774,9 @@ pub fn enrich_processes_at(
     requirements: ProcessEnrichmentRequirements,
 ) {
     apply_cached_metadata(processes, rows, requirements);
-    for index in rows_needing_query(processes, rows.iter().copied(), requirements) {
-        query_process_metadata(&mut processes[index..=index], requirements);
+    let needing = rows_needing_query(processes, rows.iter().copied(), requirements);
+    if !needing.is_empty() {
+        query_process_metadata_indices(processes, &needing, requirements);
     }
 }
 
@@ -714,8 +785,8 @@ pub fn enrich_processes_at(
 /// Almost every call finds every needed fact cached already: the collector
 /// hydrates each snapshot, and earlier passes cached what they queried. So
 /// the cache is applied to all rows (a read-locked lookup each) and the
-/// query pass, with its per-row state, handle opens and cache write lock,
-/// runs only for rows that still need a Windows query.
+/// query pass runs once in a single batched pass for only the rows that still
+/// need a Windows query.
 #[cfg(windows)]
 pub fn enrich_processes_for(
     processes: &mut [ProcessInfo],
@@ -723,21 +794,18 @@ pub fn enrich_processes_for(
 ) {
     hydrate_processes_from_cache(processes);
     let needing = rows_needing_query(processes, 0..processes.len(), requirements);
-    if needing.len() * 2 >= processes.len() && !needing.is_empty() {
-        // Mostly uncached (first display, first filter): one batched pass.
-        query_process_metadata(processes, requirements);
-    } else {
-        for index in needing {
-            query_process_metadata(&mut processes[index..=index], requirements);
-        }
+    if !needing.is_empty() {
+        query_process_metadata_indices(processes, &needing, requirements);
     }
 }
 
-/// The query pass behind [`enrich_processes_for`]: opens each process that
-/// needs a fact the cache lacks, queries it, and caches the results.
+/// The batched query pass behind [`enrich_processes_at`] and
+/// [`enrich_processes_for`]: opens each indexed process that needs a fact the
+/// cache lacks, queries it, and updates the cache in a single write lock.
 #[cfg(windows)]
-fn query_process_metadata(
+fn query_process_metadata_indices(
     processes: &mut [ProcessInfo],
+    indices: &[usize],
     requirements: ProcessEnrichmentRequirements,
 ) {
     use super::cache::CACHE;
@@ -752,6 +820,7 @@ fn query_process_metadata(
         elevation: Option<bool>,
         arch: Option<ProcessArch>,
         exe_path: Option<String>,
+        command_line: Option<Arc<str>>,
         user: Option<Arc<str>>,
         efficiency_mode: Option<bool>,
         efficiency_valid: bool,
@@ -759,9 +828,10 @@ fn query_process_metadata(
     }
     let now = std::time::Instant::now();
     let cache_facts: Vec<CachedFacts> = CACHE.with_read(|cache| {
-        processes
+        indices
             .iter()
-            .map(|process| {
+            .map(|&idx| {
+                let process = &processes[idx];
                 let entry = cache
                     .get(&process.pid)
                     .filter(|entry| entry.create_time == process.create_time_100ns);
@@ -770,6 +840,7 @@ fn query_process_metadata(
                     elevation: entry.and_then(|e| e.is_elevated),
                     arch: entry.and_then(|e| e.arch),
                     exe_path: entry.and_then(|e| e.exe_path.clone()),
+                    command_line: entry.and_then(|e| e.command_line.clone()),
                     user: entry.and_then(|e| e.user.clone()),
                     efficiency_mode: if efficiency_valid {
                         entry.and_then(|e| e.efficiency_mode)
@@ -784,10 +855,11 @@ fn query_process_metadata(
     });
 
     // Query data sequentially - parallel overhead exceeds benefit for this workload
-    let enriched_data: Vec<EnrichedProcessData> = processes
+    let enriched_data: Vec<EnrichedProcessData> = indices
         .iter()
         .enumerate()
-        .map(|(row_idx, p)| {
+        .map(|(row_idx, &proc_idx)| {
+            let p = &processes[proc_idx];
             let identity = p.identity();
             let pid = identity.pid;
             if pid == 0 || pid == 4 {
@@ -803,8 +875,9 @@ fn query_process_metadata(
                     query_attempted: false,
                     is_elevated: pid == 4, // System process is elevated
                     arch: ProcessArch::Native,
-                    user: Some(Arc::from(SYSTEM_STR)),
+                    user: Some(Arc::clone(&SYSTEM_ARC)),
                     exe_path: String::new(),
+                    command_line: None,
                 };
             }
 
@@ -816,6 +889,7 @@ fn query_process_metadata(
             let cached_elevation = facts.elevation;
             let cached_arch = facts.arch;
             let cached_exe_path = facts.exe_path.clone();
+            let cached_command_line = facts.command_line.clone();
             let cached_user = facts.user.clone();
             let efficiency_valid = facts.efficiency_valid;
             let cached_efficiency_mode = if efficiency_valid {
@@ -860,6 +934,7 @@ fn query_process_metadata(
                     arch: cached_arch.unwrap_or(p.arch),
                     user,
                     exe_path: cached_exe_path.unwrap_or_default(),
+                    command_line: cached_command_line,
                 };
             }
 
@@ -869,10 +944,10 @@ fn query_process_metadata(
             // semantically wrong.
             let shared_mem = p.shared_mem;
 
-            // Use cached exe_path or query if needed.
+            // Use cached exe_path/command_line or query if needed.
             let mut exe_path_fresh = false;
-            let exe_path = if requirements.exe_path {
-                if let Some(path) = cached_exe_path.as_ref().filter(|p| !p.is_empty()) {
+            let (exe_path, command_line) = if requirements.exe_path {
+                let path = if let Some(path) = cached_exe_path.as_ref().filter(|p| !p.is_empty()) {
                     path.clone()
                 } else if let Some(h) = handle {
                     let path = query_exe_path(h);
@@ -880,9 +955,17 @@ fn query_process_metadata(
                     path
                 } else {
                     String::new()
-                }
+                };
+                let cmdline = if cached_command_line.is_some() {
+                    cached_command_line
+                } else if let Some(h) = handle {
+                    query_command_line(h)
+                } else {
+                    None
+                };
+                (path, cmdline)
             } else {
-                String::new()
+                (String::new(), cached_command_line)
             };
 
             // Use cached efficiency mode or query if stale
@@ -1066,6 +1149,7 @@ fn query_process_metadata(
                 arch,
                 user,
                 exe_path,
+                command_line,
             }
         })
         .collect();
@@ -1091,6 +1175,9 @@ fn query_process_metadata(
                 }
                 if data.exe_path_fresh {
                     entry.exe_path = Some(data.exe_path.clone());
+                }
+                if let Some(ref cmdline) = data.command_line {
+                    entry.command_line = Some(cmdline.clone());
                 }
                 if data.elevation_fresh {
                     entry.is_elevated = Some(data.is_elevated);
@@ -1119,7 +1206,8 @@ fn query_process_metadata(
     // while enrich_processes only runs on VISIBLE processes. Overwriting would create inconsistency
     // where visible processes have different (GetProcessTimes) values than non-visible ones (NtQuerySystemInformation).
     // This caused a bug where rows appeared to "stop updating" when sorting changed which processes were visible.
-    for proc in processes.iter_mut() {
+    for &idx in indices {
+        let proc = &mut processes[idx];
         if let Some(data) = data_map.get(&proc.pid) {
             if data.identity != proc.identity() {
                 continue;
@@ -1140,13 +1228,20 @@ fn query_process_metadata(
                 proc.user = user.clone();
                 proc.user_lower = user.to_lowercase().into();
             }
-            // Update exe_path and command if we got a valid path
+            // Update exe_path and command (preferring full command_line when available)
             if !data.exe_path.is_empty() && data.exe_path != *proc.exe_path {
-                // Share one allocation between exe_path and command (refcounted).
                 let path: Arc<str> = Arc::from(data.exe_path.clone());
                 proc.exe_path = path.clone();
-                proc.command = path;
-                proc.command_lower = data.exe_path.to_lowercase().into();
+                if data.command_line.is_none() {
+                    proc.command = path;
+                    proc.command_lower = data.exe_path.to_lowercase().into();
+                }
+            }
+            if let Some(ref cmdline) = data.command_line
+                && *cmdline != proc.command
+            {
+                proc.command = cmdline.clone();
+                proc.command_lower = cmdline.to_lowercase().into();
             }
         }
     }
@@ -1205,9 +1300,17 @@ fn hydrate_one(
         && path != &*process.exe_path
     {
         let path: Arc<str> = Arc::from(path);
-        process.command_lower = path.to_lowercase().into();
         process.exe_path = path.clone();
-        process.command = path;
+        if entry.command_line.is_none() {
+            process.command_lower = path.to_lowercase().into();
+            process.command = path;
+        }
+    }
+    if let Some(cmdline) = entry.command_line.as_ref()
+        && *cmdline != process.command
+    {
+        process.command = cmdline.clone();
+        process.command_lower = cmdline.to_lowercase().into();
     }
 }
 
@@ -1372,6 +1475,7 @@ impl ProcessInfo {
             .working_set()
             .saturating_sub(proc.private_working_set());
         self.priority = proc.base_priority();
+        self.status = proc.status();
         self.thread_count = proc.thread_count();
         self.handle_count = proc.handle_count();
         self.io_read_bytes = proc.read_bytes();
@@ -1380,14 +1484,10 @@ impl ProcessInfo {
         self.parent_pid = proc.parent_pid();
 
         // Native unit passthrough: ticks need no conversion.
-        self.cpu_time = proc.kernel_time() + proc.user_time();
+        self.cpu_time = proc.kernel_time().saturating_add(proc.user_time());
 
         self.create_time_100ns = proc.create_time();
         self.start_time = filetime_to_unix(self.create_time_100ns) as u32;
-
-        let (exe_updated, exe_deleted) = check_exe_status(&self.exe_path, self.create_time_100ns);
-        self.exe_updated = exe_updated;
-        self.exe_deleted = exe_deleted;
     }
 
     /// Create ProcessInfo from raw SystemProcess
@@ -1439,9 +1539,9 @@ impl ProcessInfo {
                         .and_then(|e| e.user.clone())
                         .unwrap_or_else(|| {
                             if pid == 0 || pid == 4 {
-                                Arc::from(SYSTEM_STR)
+                                Arc::clone(&SYSTEM_ARC)
                             } else {
-                                Arc::from("-")
+                                Arc::clone(&DASH_ARC)
                             }
                         });
 
@@ -1454,7 +1554,7 @@ impl ProcessInfo {
             0.0
         };
 
-        let cpu_time = proc.kernel_time() + proc.user_time();
+        let cpu_time = proc.kernel_time().saturating_add(proc.user_time());
 
         let start_time = filetime_to_unix(create_time_100ns) as u32;
 
@@ -1470,7 +1570,7 @@ impl ProcessInfo {
                 (path.clone(), path, lower)
             } else {
                 // No exe path: command falls back to the (already-owned) name.
-                (Arc::from(""), name.clone(), name_lower.clone())
+                (Arc::clone(&EMPTY_ARC), name.clone(), name_lower.clone())
             };
 
         let (exe_updated, exe_deleted) = check_exe_status(&exe_path, create_time_100ns);
@@ -1484,7 +1584,7 @@ impl ProcessInfo {
             exe_path,
             command,
             user,
-            status: b'?',
+            status: proc.status(),
             cpu_percent,
             mem_percent,
             virtual_mem: proc.virtual_size(),
@@ -1530,6 +1630,58 @@ pub fn kill_process(identity: ProcessIdentity) -> Result<(), String> {
         result.map_err(|e| format!("Cannot terminate: {}", e))?;
     }
     Ok(())
+}
+
+/// Suspend all threads of a process (`NtSuspendProcess`, Windows equivalent of `SIGSTOP`).
+#[cfg(windows)]
+pub fn suspend_process(identity: ProcessIdentity) -> Result<(), String> {
+    use windows::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process_handle: HANDLE) -> i32;
+    }
+
+    unsafe {
+        let handle = open_verified_process(identity, PROCESS_SUSPEND_RESUME)?;
+        let status = NtSuspendProcess(handle);
+        let _ = CloseHandle(handle);
+        if status < 0 {
+            return Err(format!("NtSuspendProcess failed: 0x{:08X}", status as u32));
+        }
+    }
+    Ok(())
+}
+
+/// Resume all threads of a suspended process (`NtResumeProcess`, Windows equivalent of `SIGCONT`).
+#[cfg(windows)]
+pub fn resume_process(identity: ProcessIdentity) -> Result<(), String> {
+    use windows::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process_handle: HANDLE) -> i32;
+    }
+
+    unsafe {
+        let handle = open_verified_process(identity, PROCESS_SUSPEND_RESUME)?;
+        let status = NtResumeProcess(handle);
+        let _ = CloseHandle(handle);
+        if status < 0 {
+            return Err(format!("NtResumeProcess failed: 0x{:08X}", status as u32));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn suspend_process(_identity: ProcessIdentity) -> Result<(), String> {
+    Err("Suspend is only available on Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn resume_process(_identity: ProcessIdentity) -> Result<(), String> {
+    Err("Resume is only available on Windows".to_string())
 }
 
 #[cfg(not(windows))]
@@ -1608,11 +1760,12 @@ pub fn set_efficiency_mode(identity: ProcessIdentity, enabled: bool) -> Result<(
     unsafe {
         let handle = open_verified_process(identity, PROCESS_SET_INFORMATION)?;
 
-        // Use both throttling flags like the working implementation in main.rs
+        // Windows 11 supports both EXECUTION_SPEED and IGNORE_TIMER_RESOLUTION;
+        // Windows 10 rejects IGNORE_TIMER_RESOLUTION with ERROR_INVALID_PARAMETER,
+        // so fall back to EXECUTION_SPEED alone on failure.
         let control_mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
             | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
 
-        // StateMask: same as ControlMask to enable, default (0) to disable
         let mut throttle_state: PROCESS_POWER_THROTTLING_STATE = std::mem::zeroed();
         throttle_state.Version = 1;
         throttle_state.ControlMask = control_mask;
@@ -1620,12 +1773,26 @@ pub fn set_efficiency_mode(identity: ProcessIdentity, enabled: bool) -> Result<(
             throttle_state.StateMask = control_mask;
         }
 
-        let result = SetProcessInformation(
+        let mut result = SetProcessInformation(
             handle,
             ProcessPowerThrottling,
             &mut throttle_state as *mut _ as *mut _,
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         );
+        if result.is_err() {
+            throttle_state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            throttle_state.StateMask = if enabled {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            };
+            result = SetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                &mut throttle_state as *mut _ as *mut _,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
 
         let _ = CloseHandle(handle);
         result.map_err(|e| format!("Cannot set efficiency mode: {}", e))?;
@@ -1656,10 +1823,12 @@ pub fn set_efficiency_mode(_identity: ProcessIdentity, _enabled: bool) -> Result
 /// Get process CPU affinity mask
 #[cfg(windows)]
 pub fn get_process_affinity(identity: ProcessIdentity) -> Result<u64, String> {
-    use windows::Win32::System::Threading::{GetProcessAffinityMask, PROCESS_QUERY_INFORMATION};
+    use windows::Win32::System::Threading::{
+        GetProcessAffinityMask, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     unsafe {
-        let handle = open_verified_process(identity, PROCESS_QUERY_INFORMATION)?;
+        let handle = open_verified_process(identity, PROCESS_QUERY_LIMITED_INFORMATION)?;
         let mut process_mask: usize = 0;
         let mut system_mask: usize = 0;
         let result = GetProcessAffinityMask(handle, &mut process_mask, &mut system_mask);
@@ -1742,10 +1911,10 @@ mod verified_query_tests {
 mod exe_path_query_tests {
     use super::query_exe_path_with;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER};
-    use windows::core::{Error, HRESULT};
+    use windows::core::Error;
 
     fn insufficient_buffer() -> Error {
-        Error::from_hresult(HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0))
+        Error::from_hresult(ERROR_INSUFFICIENT_BUFFER.to_hresult())
     }
 
     #[test]
@@ -1802,9 +1971,7 @@ mod exe_path_query_tests {
         let mut calls = 0;
         let path = query_exe_path_with(|_, _| {
             calls += 1;
-            Err(Error::from_hresult(HRESULT::from_win32(
-                ERROR_ACCESS_DENIED.0,
-            )))
+            Err(Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult()))
         });
         assert!(path.is_empty());
         assert_eq!(calls, 1);

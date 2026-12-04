@@ -594,13 +594,15 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
         .fg(theme.meter_label)
         .add_modifier(Modifier::BOLD);
 
+    let display_idx = cpu_idx + usize::from(app.config.count_cpus_from_one);
+
     match mode {
         MeterMode::Text => {
             // Text mode: just show "N: XX.X%"
             slots.line(
                 area,
                 [
-                    Span::styled(pooled_fmt(format_args!("{:>2}", cpu_idx)), label_style),
+                    Span::styled(pooled_fmt(format_args!("{:>2}", display_idx)), label_style),
                     Span::styled(": ", Style::default().fg(theme.text)),
                     Span::styled(
                         tenths_text(usage_clamped, 5, "%"),
@@ -625,7 +627,7 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
             slots.line(
                 area,
                 [
-                    Span::styled(pooled_fmt(format_args!("{:>2}[", cpu_idx)), label_style),
+                    Span::styled(pooled_fmt(format_args!("{:>2}[", display_idx)), label_style),
                     graph.style(
                         Style::default()
                             .fg(theme.cpu_color(usage_clamped))
@@ -643,7 +645,7 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
             // htop uses: nice(blue) + user(green) + system(red) + iowait(gray)
             let bar_width =
                 (area.width.saturating_sub(11) as usize).min(max_bar_width(area.width as usize));
-            let label = Span::styled(pooled_fmt(format_args!("{:>2}[", cpu_idx)), label_style);
+            let label = Span::styled(pooled_fmt(format_args!("{:>2}[", display_idx)), label_style);
             let percent = Span::styled(
                 tenths_text(usage_clamped, 5, "%]"),
                 Style::default().fg(theme.text),
@@ -652,21 +654,22 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
             let breakdown = app.system_metrics.cpu.core_breakdown.get(cpu_idx).copied();
 
             if let Some(bd) = breakdown {
-                // Calculate widths for each segment
+                // Calculate widths for each segment (rounded instead of truncated)
                 let user_pct = bd.user.clamp(0.0, 100.0);
                 let system_pct = bd.system.clamp(0.0, 100.0);
-                let idle_pct = bd.idle.clamp(0.0, 100.0);
+                let irq_pct = bd.irq.clamp(0.0, 100.0);
+                let softirq_pct = bd.softirq.clamp(0.0, 100.0);
 
-                // htop draws in order: nice, normal(user), system, iowait, irq, softirq, steal, guest
-                // We have user and system, with remaining being "other" or idle
-                let user_width = ((user_pct * bar_width as f32 / 100.0) as usize).min(bar_width);
-                let system_width = ((system_pct * bar_width as f32 / 100.0) as usize)
-                    .min(bar_width.saturating_sub(user_width));
-                // iowait/other shows as gray - estimated from non-idle, non-user, non-system
-                let other_pct = (100.0 - user_pct - system_pct - idle_pct).max(0.0);
-                let other_width = ((other_pct * bar_width as f32 / 100.0) as usize)
-                    .min(bar_width.saturating_sub(user_width + system_width));
-                let empty_width = bar_width.saturating_sub(user_width + system_width + other_width);
+                // htop draws in order: normal(user), system, irq, softirq
+                let bw = bar_width as f32;
+                let user_width = ((user_pct * bw / 100.0).round() as usize).min(bar_width);
+                let rem = bar_width.saturating_sub(user_width);
+                let system_width = ((system_pct * bw / 100.0).round() as usize).min(rem);
+                let rem = rem.saturating_sub(system_width);
+                let irq_width = ((irq_pct * bw / 100.0).round() as usize).min(rem);
+                let rem = rem.saturating_sub(irq_width);
+                let softirq_width = ((softirq_pct * bw / 100.0).round() as usize).min(rem);
+                let empty_width = rem.saturating_sub(softirq_width);
 
                 slots.line(
                     area,
@@ -679,8 +682,13 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
                             bar_fill(system_width),
                             Style::default().fg(theme.cpu_system),
                         ),
-                        // IO wait/other - gray (htop: CPU_IOWAIT)
-                        Span::styled(bar_fill(other_width), Style::default().fg(theme.cpu_iowait)),
+                        // Hardware IRQ time - yellow (htop: CPU_IRQ)
+                        Span::styled(bar_fill(irq_width), Style::default().fg(theme.cpu_irq)),
+                        // SoftIRQ / DPC time - magenta (htop: CPU_SOFTIRQ)
+                        Span::styled(
+                            bar_fill(softirq_width),
+                            Style::default().fg(theme.cpu_softirq),
+                        ),
                         // Empty space
                         Span::styled(
                             bar_empty(empty_width),
@@ -692,7 +700,8 @@ fn draw_cpu_bar(slots: &mut Slots, app: &App, cpu_idx: usize, usage: f32, area: 
             } else {
                 // Fallback: single color bar based on usage threshold
                 let bar_color = theme.cpu_color(usage_clamped);
-                let filled = ((usage_clamped as usize) * bar_width / 100).min(bar_width);
+                let filled =
+                    ((usage_clamped * bar_width as f32 / 100.0).round() as usize).min(bar_width);
                 let empty = bar_width - filled;
 
                 slots.line(

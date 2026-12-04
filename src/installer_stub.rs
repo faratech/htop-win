@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum UpdateStatus {
     Downloaded { version: String, path: PathBuf },
     UpToDate,

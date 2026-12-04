@@ -83,7 +83,7 @@ pub fn check_signer_chain(chain: &SignerChain) -> Result<(), String> {
             describe(leaf)
         ));
     }
-    let [_, issuing_ca, pca, root, ..] = chain.subjects.as_slice() else {
+    let [_, issuing_ca, pca, root] = chain.subjects.as_slice() else {
         return Err(format!(
             "signer chain has {} certificates, expected the 4-level Trusted Signing chain",
             chain.subjects.len()
@@ -169,9 +169,11 @@ pub fn check_update_identity(
         ));
     }
     match rule {
-        VersionRule::Reinstall(_) if is_newer(running, version) => Err(format!(
-            "FileVersion {version} is older than the running {running}"
-        )),
+        VersionRule::Reinstall(_) if version != running && !is_newer(version, running) => {
+            Err(format!(
+                "FileVersion {version} is older than or incompatible with the running {running}"
+            ))
+        }
         VersionRule::Release(_) | VersionRule::NewerThanRunning if !is_newer(version, running) => {
             Err(format!(
                 "FileVersion {version} is not newer than the running {running}"
@@ -463,5 +465,43 @@ mod tests {
                 "{case} accepted"
             );
         }
+    }
+
+    #[test]
+    fn deeper_than_four_cert_chain_is_refused() {
+        let mut chain = release_chain();
+        chain.subjects.push(subject(&[
+            (OID_COMMON_NAME, "Rogue Root"),
+            (OID_ORGANIZATION, "Evil Corp"),
+        ]));
+        assert!(check_signer_chain(&chain).is_err());
+    }
+
+    #[test]
+    fn reinstall_fails_closed_on_non_semver() {
+        let parse_semver = |s: &str| -> Option<(u32, u32, u32)> {
+            let mut parts = s.split('.');
+            let a = parts.next()?.parse().ok()?;
+            let b = parts.next()?.parse().ok()?;
+            let c = parts.next()?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some((a, b, c))
+        };
+        let is_newer_fallible = |a: &str, b: &str| match (parse_semver(a), parse_semver(b)) {
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        };
+        let rule = VersionRule::Reinstall("not-a-semver");
+        assert!(
+            check_update_identity(&strings("not-a-semver"), rule, "0.2.13", is_newer_fallible)
+                .is_err()
+        );
+        let same_rule = VersionRule::Reinstall("0.2.13");
+        assert_eq!(
+            check_update_identity(&strings("0.2.13"), same_rule, "0.2.13", is_newer_fallible),
+            Ok(())
+        );
     }
 }

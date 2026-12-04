@@ -4,8 +4,12 @@
 pub struct CpuBreakdown {
     /// User mode CPU usage percentage
     pub user: f32,
-    /// Kernel/system mode CPU usage percentage
+    /// Kernel/system mode CPU usage percentage (excluding IRQ & DPC)
     pub system: f32,
+    /// Hardware interrupt (IRQ) CPU usage percentage
+    pub irq: f32,
+    /// Deferred Procedure Call (DPC / SoftIRQ) CPU usage percentage
+    pub softirq: f32,
     /// Idle percentage (for reference, not displayed in bar)
     pub idle: f32,
 }
@@ -20,11 +24,10 @@ pub struct CpuInfo {
 }
 
 impl CpuInfo {
-    /// Create CpuInfo using Windows PDH (Performance Data Helper)
-    /// This matches Task Manager's CPU usage calculation
+    /// Create CpuInfo using NtQuerySystemInformation(SystemProcessorPerformanceInformation)
     #[cfg(windows)]
     pub fn from_native() -> Self {
-        let (core_usage, core_breakdown) = get_cpu_info_pdh();
+        let (core_usage, core_breakdown) = get_cpu_info_nt();
         Self {
             core_usage,
             core_breakdown,
@@ -36,11 +39,10 @@ impl CpuInfo {
         Self::default()
     }
 
-    /// In-place refresh reusing `core_usage`/`core_breakdown` capacity across
-    /// ticks (the vecs only resize on hot-add, where PDH re-registers anyway).
+    /// In-place refresh reusing `core_usage`/`core_breakdown` capacity across ticks.
     #[cfg(windows)]
     pub fn refresh_in_place(&mut self) {
-        get_cpu_info_pdh_into(&mut self.core_usage, &mut self.core_breakdown);
+        get_cpu_info_nt_into(&mut self.core_usage, &mut self.core_breakdown);
     }
 
     #[cfg(not(windows))]
@@ -66,14 +68,12 @@ impl CpuInfo {
     }
 }
 
-/// Set up the PDH counters and take their first (priming) sample, so the next
-/// [`CpuInfo::refresh_in_place`] reports real rates. Setup loads Windows'
-/// performance-counter machinery and costs hundreds of milliseconds, so the
-/// collector runs it after the first frame is published, not before it.
+/// Take the priming sample so the next [`CpuInfo::refresh_in_place`] reports
+/// real rates immediately (costs a single ~5us NT syscall, zero PDH overhead).
 #[cfg(windows)]
 pub(crate) fn prime_counters() {
     let (mut usage, mut breakdowns) = (Vec::new(), Vec::new());
-    get_cpu_info_pdh_into(&mut usage, &mut breakdowns);
+    get_cpu_info_nt_into(&mut usage, &mut breakdowns);
 }
 
 #[cfg(not(windows))]
@@ -90,22 +90,24 @@ fn zero_readings(cpu_count: usize, core_usage: &mut Vec<f32>, breakdowns: &mut V
         CpuBreakdown {
             user: 0.0,
             system: 0.0,
+            irq: 0.0,
+            softirq: 0.0,
             idle: 100.0,
         },
     );
 }
 
-/// Re-prime flag for [`reset_first_sample`]: the PDH state lives inside
-/// `get_cpu_info_pdh_into`, so the reset is requested via this flag and
-/// applied on the next collection.
+/// Re-prime flag for [`reset_first_sample`]: clears the previous NT counter
+/// baseline on the next collection so post-pause samples report 0% instead of
+/// a gap-averaged rate.
 #[cfg(windows)]
-static PDH_REPRIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CPU_REPRIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Re-prime PDH so the first collection after the CPU gate is re-enabled
+/// Re-prime CPU counters so the first collection after the CPU gate is re-enabled
 /// re-baselines (reports 0%) instead of a gap-averaged rate.
 #[cfg(windows)]
 pub(crate) fn reset_first_sample() {
-    PDH_REPRIME.store(true, std::sync::atomic::Ordering::Relaxed);
+    CPU_REPRIME.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(not(windows))]
@@ -146,9 +148,10 @@ fn with_layout<R>(f: impl FnOnce(&[(u16, u32)]) -> R) -> R {
 }
 
 /// Cached processor layout (see [`LAYOUT_TTL`]). The vector is tiny (one entry
-/// per logical processor); cold paths (counter registration, debug dumps) may
-/// as well clone it — hot paths should prefer [`cached_processor_layout_len`].
+/// per logical processor); cold paths (debug dumps) may clone it — hot paths
+/// should prefer [`cached_processor_layout_len`].
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn cached_processor_layout() -> Vec<(u16, u32)> {
     with_layout(<[(u16, u32)]>::to_vec)
 }
@@ -199,226 +202,214 @@ fn processor_layout() -> Vec<(u16, u32)> {
     layout
 }
 
-/// PDH-based CPU info collection using Windows Performance Counters
-/// This is the same method Task Manager uses
+/// Layout of `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` (class 8, 48 bytes).
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorPerfSample {
+    idle_time: i64,
+    kernel_time: i64, // Includes idle_time, dpc_time, and interrupt_time
+    user_time: i64,
+    dpc_time: i64,
+    interrupt_time: i64,
+    interrupt_count: u32,
+    _pad: u32,
+}
+
+/// Compute per-core utilization and (user, system, irq, softirq, idle) breakdown
+/// from two consecutive `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` samples.
+#[cfg(any(windows, test))]
+fn compute_core_breakdown(
+    prev: ProcessorPerfSample,
+    cur: ProcessorPerfSample,
+) -> (f32, CpuBreakdown) {
+    let d_idle = cur.idle_time.saturating_sub(prev.idle_time).max(0) as u64;
+    let d_kernel = cur.kernel_time.saturating_sub(prev.kernel_time).max(0) as u64;
+    let d_user = cur.user_time.saturating_sub(prev.user_time).max(0) as u64;
+    let d_dpc = cur.dpc_time.saturating_sub(prev.dpc_time).max(0) as u64;
+    let d_irq = cur
+        .interrupt_time
+        .saturating_sub(prev.interrupt_time)
+        .max(0) as u64;
+
+    let d_total = d_kernel.saturating_add(d_user);
+    if d_total == 0 {
+        return (
+            0.0,
+            CpuBreakdown {
+                user: 0.0,
+                system: 0.0,
+                irq: 0.0,
+                softirq: 0.0,
+                idle: 100.0,
+            },
+        );
+    }
+
+    // In Windows NT, KernelTime includes IdleTime, InterruptTime, and DpcTime.
+    let d_priv = d_kernel.saturating_sub(d_idle);
+    let d_irq_clamped = d_irq.min(d_priv);
+    let d_dpc_clamped = d_dpc.min(d_priv.saturating_sub(d_irq_clamped));
+    let d_sys_pure = d_priv
+        .saturating_sub(d_irq_clamped)
+        .saturating_sub(d_dpc_clamped);
+
+    let inv = 100.0 / (d_total as f64);
+    let user = (d_user as f64 * inv).clamp(0.0, 100.0) as f32;
+    let system = (d_sys_pure as f64 * inv).clamp(0.0, 100.0) as f32;
+    let irq = (d_irq_clamped as f64 * inv).clamp(0.0, 100.0) as f32;
+    let softirq = (d_dpc_clamped as f64 * inv).clamp(0.0, 100.0) as f32;
+    let total = (user + system + irq + softirq).min(100.0);
+    let idle = (100.0 - total).max(0.0);
+
+    (
+        total,
+        CpuBreakdown {
+            user,
+            system,
+            irq,
+            softirq,
+            idle,
+        },
+    )
+}
+
+/// Query `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` for all logical processors
+/// across all processor groups. Uses 1 syscall on <=64-core hosts and 1 syscall
+/// per processor group via `NtQuerySystemInformationEx` on >64-core hosts.
 #[cfg(windows)]
-fn get_cpu_info_pdh() -> (Vec<f32>, Vec<CpuBreakdown>) {
+fn sample_all_processors(out: &mut Vec<ProcessorPerfSample>) -> bool {
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+    };
+    use windows::Win32::System::Threading::{
+        GetActiveProcessorCount, GetActiveProcessorGroupCount,
+    };
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformationEx(
+            system_information_class: i32,
+            input_buffer: *const std::ffi::c_void,
+            input_buffer_length: u32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    out.clear();
+    let groups = unsafe { GetActiveProcessorGroupCount() };
+    if groups <= 1 {
+        let count = cached_processor_layout_len().max(1);
+        out.resize(count, ProcessorPerfSample::default());
+        let mut ret_len = 0u32;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessorPerformanceInformation,
+                out.as_mut_ptr().cast(),
+                (out.len() * std::mem::size_of::<ProcessorPerfSample>()) as u32,
+                &mut ret_len,
+            )
+        };
+        if status.is_err() {
+            out.clear();
+            return false;
+        }
+        let filled = (ret_len as usize) / std::mem::size_of::<ProcessorPerfSample>();
+        out.truncate(filled.min(out.len()));
+        return !out.is_empty();
+    }
+
+    // Multi-group host (>64 logical processors): query each group individually.
+    let mut group_buf: Vec<ProcessorPerfSample> = Vec::with_capacity(64);
+    for group in 0..groups {
+        let count = unsafe { GetActiveProcessorCount(group) } as usize;
+        if count == 0 {
+            continue;
+        }
+        group_buf.clear();
+        group_buf.resize(count, ProcessorPerfSample::default());
+        let mut ret_len = 0u32;
+        let group_id: u16 = group;
+        let nt_status = unsafe {
+            NtQuerySystemInformationEx(
+                SystemProcessorPerformanceInformation.0,
+                (&raw const group_id).cast(),
+                std::mem::size_of::<u16>() as u32,
+                group_buf.as_mut_ptr().cast(),
+                (group_buf.len() * std::mem::size_of::<ProcessorPerfSample>()) as u32,
+                &mut ret_len,
+            )
+        };
+        if nt_status < 0 {
+            out.clear();
+            return false;
+        }
+        let filled = (ret_len as usize) / std::mem::size_of::<ProcessorPerfSample>();
+        out.extend_from_slice(&group_buf[..filled.min(group_buf.len())]);
+    }
+    !out.is_empty()
+}
+
+/// NT-based CPU info collection (single syscall per processor group, zero PDH
+/// startup latency, includes IRQ and DPC/SoftIRQ breakdown).
+#[cfg(windows)]
+fn get_cpu_info_nt() -> (Vec<f32>, Vec<CpuBreakdown>) {
     let mut core_usage = Vec::new();
     let mut core_breakdown = Vec::new();
-    get_cpu_info_pdh_into(&mut core_usage, &mut core_breakdown);
+    get_cpu_info_nt_into(&mut core_usage, &mut core_breakdown);
     (core_usage, core_breakdown)
 }
 
-/// [`get_cpu_info_pdh`] writing into caller-owned vecs so per-tick capacity
-/// is reused (core count changes re-register the PDH state anyway).
 #[cfg(windows)]
-fn get_cpu_info_pdh_into(core_usage: &mut Vec<f32>, breakdowns: &mut Vec<CpuBreakdown>) {
+fn get_cpu_info_nt_into(core_usage: &mut Vec<f32>, breakdowns: &mut Vec<CpuBreakdown>) {
     use std::sync::Mutex;
-    use windows::Win32::System::Performance::{
-        PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
-        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
-        PdhOpenQueryW,
-    };
-    use windows::core::PCWSTR;
 
-    /// Wrapper to make PDH handles Send (they're only accessed with mutex held)
-    struct SendPtr(*mut std::ffi::c_void);
-    unsafe impl Send for SendPtr {}
-    impl SendPtr {
-        fn as_query(&self) -> PDH_HQUERY {
-            PDH_HQUERY(self.0)
-        }
-        fn as_counter(&self) -> PDH_HCOUNTER {
-            PDH_HCOUNTER(self.0)
-        }
+    #[derive(Default)]
+    struct NtCpuState {
+        prev: Vec<ProcessorPerfSample>,
+        cur: Vec<ProcessorPerfSample>,
     }
 
-    /// Counter set for each CPU core (user time, privileged/system time)
-    struct CoreCounters {
-        user: SendPtr,
-        privileged: SendPtr,
+    static NT_CPU_STATE: Mutex<Option<NtCpuState>> = Mutex::new(None);
+
+    let mut guard = NT_CPU_STATE.lock().unwrap();
+    let state = guard.get_or_insert_with(NtCpuState::default);
+
+    if CPU_REPRIME.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        state.prev.clear();
     }
 
-    /// Static state for PDH query (persists across calls)
-    struct PdhState {
-        query: SendPtr,
-        core_counters: Vec<CoreCounters>,
-        initialized: bool,
-        first_sample_done: bool,
+    if !sample_all_processors(&mut state.cur) {
+        zero_readings(cached_processor_layout_len(), core_usage, breakdowns);
+        return;
     }
 
-    impl Default for PdhState {
-        fn default() -> Self {
-            Self {
-                query: SendPtr(std::ptr::null_mut()),
-                core_counters: Vec::new(),
-                initialized: false,
-                first_sample_done: false,
-            }
-        }
-    }
-
-    // Drop implementation to close PDH query (won't be called in static, but good practice)
-    impl Drop for PdhState {
-        fn drop(&mut self) {
-            if self.initialized {
-                unsafe {
-                    let _ = PdhCloseQuery(self.query.as_query());
-                }
-            }
-        }
-    }
-
-    /// Helper to add a PDH counter
-    unsafe fn add_counter(query: PDH_HQUERY, path: &str) -> Option<SendPtr> {
-        let path_wide: Vec<u16> = format!("{}\0", path).encode_utf16().collect();
-        let mut counter = PDH_HCOUNTER::default();
-        let status =
-            unsafe { PdhAddEnglishCounterW(query, PCWSTR(path_wide.as_ptr()), 0, &mut counter) };
-        if status == 0 {
-            Some(SendPtr(counter.0))
-        } else {
-            None
-        }
-    }
-
-    /// Helper to get counter value as f32 percentage
-    unsafe fn get_counter_value(counter: &SendPtr) -> f32 {
-        let mut value = PDH_FMT_COUNTERVALUE::default();
-        let status = unsafe {
-            PdhGetFormattedCounterValue(counter.as_counter(), PDH_FMT_DOUBLE, None, &mut value)
-        };
-        if status == 0 && value.CStatus == PDH_CSTATUS_VALID_DATA {
-            unsafe { (value.Anonymous.doubleValue as f32).clamp(0.0, 100.0) }
-        } else {
-            0.0
-        }
-    }
-
-    static PDH_STATE: Mutex<Option<PdhState>> = Mutex::new(None);
-
-    let mut state_guard = PDH_STATE.lock().unwrap();
-    let state = state_guard.get_or_insert_with(PdhState::default);
-
-    if PDH_REPRIME.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        state.first_sample_done = false;
-    }
-
-    // Every logical processor across all processor groups (handles >64-CPU
-    // systems, which Windows splits into groups of up to 64). Cached: topology
-    // only changes on hot-add or processor-group reassignment.
-    let cpu_count = cached_processor_layout_len();
-
-    // Re-register counters when the topology changed since init (hot-add or a
-    // new processor group); otherwise new cores stay invisible until restart.
-    // The replaced state's Drop closes the old query, so no manual close here
-    // (that would double-close the handle).
-    if state.initialized && state.core_counters.len() != cpu_count {
-        *state = PdhState::default();
-    }
-
-    // Initialize PDH query if needed
-    if !state.initialized {
-        unsafe {
-            // Open a real-time query
-            let mut query = PDH_HQUERY::default();
-            let status = PdhOpenQueryW(PCWSTR::null(), 0, &mut query);
-            if status != 0 {
-                let (usage, breakdown) = fallback_cpu_info(cpu_count);
-                *core_usage = usage;
-                *breakdowns = breakdown;
-                return;
-            }
-            // Add per-processor counters using the group-aware "Processor
-            // Information(group,n)" counterset so every group is covered:
-            // - % User Time: time in user mode
-            // - % Privileged Time: time in kernel mode (system)
-            let mut core_counters = Vec::with_capacity(cpu_count);
-            for &(group, n) in cached_processor_layout().iter() {
-                let user_path = format!("\\Processor Information({group},{n})\\% User Time");
-                let priv_path = format!("\\Processor Information({group},{n})\\% Privileged Time");
-                let user = match add_counter(query, &user_path) {
-                    Some(c) => c,
-                    None => {
-                        let _ = PdhCloseQuery(query);
-                        let (usage, breakdown) = fallback_cpu_info(cpu_count);
-                        *core_usage = usage;
-                        *breakdowns = breakdown;
-                        return;
-                    }
-                };
-                let privileged = match add_counter(query, &priv_path) {
-                    Some(c) => c,
-                    None => {
-                        let _ = PdhCloseQuery(query);
-                        let (usage, breakdown) = fallback_cpu_info(cpu_count);
-                        *core_usage = usage;
-                        *breakdowns = breakdown;
-                        return;
-                    }
-                };
-                core_counters.push(CoreCounters { user, privileged });
-            }
-
-            state.query = SendPtr(query.0);
-            state.core_counters = core_counters;
-            state.initialized = true;
-        }
-    }
-
-    // Collect query data
-    unsafe {
-        let status = PdhCollectQueryData(state.query.as_query());
-        if status != 0 {
-            let (usage, breakdown) = fallback_cpu_info(cpu_count);
-            *core_usage = usage;
-            *breakdowns = breakdown;
-            return;
-        }
-    }
-
-    // First sample just initializes - PDH needs two samples for rate counters
-    if !state.first_sample_done {
-        state.first_sample_done = true;
-        // Zeros for the first sample
+    let cpu_count = state.cur.len();
+    if state.prev.len() != cpu_count {
+        // First sample or processor hot-add/remove: store baseline and report 0%.
+        state.prev.clear();
+        state.prev.extend_from_slice(&state.cur);
         zero_readings(cpu_count, core_usage, breakdowns);
         return;
     }
 
-    // Get formatted counter values in place
-    zero_readings(cpu_count, core_usage, breakdowns);
+    core_usage.clear();
+    core_usage.reserve(cpu_count);
+    breakdowns.clear();
+    breakdowns.reserve(cpu_count);
 
-    for (idx, counters) in state.core_counters.iter().enumerate() {
-        let user_pct = unsafe { get_counter_value(&counters.user) };
-        let system_pct = unsafe { get_counter_value(&counters.privileged) };
-        let total = (user_pct + system_pct).min(100.0);
-
-        core_usage[idx] = total;
-        breakdowns[idx] = CpuBreakdown {
-            user: user_pct,
-            system: system_pct,
-            idle: (100.0 - total).max(0.0),
-        };
+    for (prev, &cur) in state.prev.iter_mut().zip(state.cur.iter()) {
+        let (total, bd) = compute_core_breakdown(*prev, cur);
+        core_usage.push(total);
+        breakdowns.push(bd);
+        *prev = cur;
     }
 }
 
-/// Fallback CPU info when PDH fails (returns zeros)
-#[cfg(windows)]
-fn fallback_cpu_info(cpu_count: usize) -> (Vec<f32>, Vec<CpuBreakdown>) {
-    let core_usage = vec![0.0; cpu_count];
-    let breakdowns = vec![
-        CpuBreakdown {
-            user: 0.0,
-            system: 0.0,
-            idle: 100.0
-        };
-        cpu_count
-    ];
-    (core_usage, breakdowns)
-}
-
 /// Diagnostics for CPU/processor-group enumeration (`--cpu-debug`): samples
-/// per-core usage twice (PDH needs two samples) and reports the group layout.
+/// per-core usage twice and reports the group layout.
 #[cfg(windows)]
 pub fn debug_dump() -> String {
     use std::fmt::Write as _;
@@ -429,9 +420,9 @@ pub fn debug_dump() -> String {
         .max()
         .map(|g| g + 1)
         .unwrap_or(0);
-    let _ = get_cpu_info_pdh(); // first sample primes the counters (returns zeros)
+    let _ = get_cpu_info_nt(); // first sample primes the baseline
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let (usage, breakdown) = get_cpu_info_pdh();
+    let (usage, breakdown) = get_cpu_info_nt();
 
     let mut out = String::new();
     let _ = writeln!(out, "Logical processors: {}", layout.len());
@@ -450,10 +441,12 @@ pub fn debug_dump() -> String {
     for (i, (u, bd)) in usage.iter().zip(breakdown.iter()).enumerate() {
         let _ = writeln!(
             out,
-            "  CPU {i:>3}: {}%  (user {} sys {})",
+            "  CPU {i:>3}: {}%  (user {} sys {} irq {} dpc {})",
             crate::numfmt::tenths_str(*u, 5),
             crate::numfmt::tenths_str(bd.user, 0),
-            crate::numfmt::tenths_str(bd.system, 0)
+            crate::numfmt::tenths_str(bd.system, 0),
+            crate::numfmt::tenths_str(bd.irq, 0),
+            crate::numfmt::tenths_str(bd.softirq, 0),
         );
     }
     out
@@ -462,4 +455,39 @@ pub fn debug_dump() -> String {
 #[cfg(not(windows))]
 pub fn debug_dump() -> String {
     "CPU / processor-group diagnostics are only available on Windows".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_core_breakdown_separates_user_sys_irq_dpc_idle() {
+        let prev = ProcessorPerfSample {
+            idle_time: 1000,
+            kernel_time: 2000,
+            user_time: 500,
+            dpc_time: 100,
+            interrupt_time: 50,
+            ..Default::default()
+        };
+        // Delta: total = (2800-2000) + (700-500) = 1000
+        // idle = 500 (50%), priv = 800-500 = 300 (30%: irq=50 [5%], dpc=100 [10%], pure sys=150 [15%])
+        // user = 200 (20%) -> total busy = 50%
+        let cur = ProcessorPerfSample {
+            idle_time: 1500,
+            kernel_time: 2800,
+            user_time: 700,
+            dpc_time: 200,
+            interrupt_time: 100,
+            ..Default::default()
+        };
+        let (total, bd) = compute_core_breakdown(prev, cur);
+        assert!((total - 50.0).abs() < 0.01);
+        assert!((bd.user - 20.0).abs() < 0.01);
+        assert!((bd.system - 15.0).abs() < 0.01);
+        assert!((bd.irq - 5.0).abs() < 0.01);
+        assert!((bd.softirq - 10.0).abs() < 0.01);
+        assert!((bd.idle - 50.0).abs() < 0.01);
+    }
 }

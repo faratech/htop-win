@@ -60,6 +60,9 @@ pub struct ProcessCacheEntry {
     pub prev_io_read: u64,
     pub prev_io_write: u64,
     pub io_updated: Instant,
+    /// True once an initial I/O baseline has been recorded for this process
+    /// identity (needed because PID 4 `System` has `create_time == 0`).
+    pub io_initialized: bool,
 
     // User info (never changes for a PID). Arc<str> so common accounts
     // (SYSTEM, LOCAL SERVICE, ...) are shared across processes rather than
@@ -70,6 +73,7 @@ pub struct ProcessCacheEntry {
     pub is_elevated: Option<bool>,
     pub arch: Option<ProcessArch>,
     pub exe_path: Option<String>,
+    pub command_line: Option<Arc<str>>,
 
     // Efficiency mode (TTL-based refresh)
     pub efficiency_mode: Option<bool>,
@@ -91,10 +95,12 @@ impl Default for ProcessCacheEntry {
             prev_io_read: 0,
             prev_io_write: 0,
             io_updated: Instant::now(),
+            io_initialized: false,
             user: None,
             is_elevated: None,
             arch: None,
             exe_path: None,
+            command_line: None,
             efficiency_mode: None,
             efficiency_updated: None,
             query_failed_at: None,
@@ -234,17 +240,43 @@ fn is_local_volume_device(device: &str) -> bool {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// First target of the DOS device link for drive `letter` (`X:`).
+/// First target of the DOS device link for drive `letter` (`X:`), cached per
+/// drive letter with a 60s TTL to avoid repeated `QueryDosDeviceW` syscalls.
 #[cfg(windows)]
 fn dos_device_target(letter: u8) -> Option<String> {
+    use std::sync::Mutex;
     use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    const DRIVE_TTL: Duration = Duration::from_secs(60);
+    type DriveEntry = (Option<String>, Option<Instant>);
+    static DRIVE_CACHE: Mutex<Option<[DriveEntry; 26]>> = Mutex::new(None);
+
+    let idx = letter.to_ascii_uppercase().checked_sub(b'A')? as usize;
+    if idx >= 26 {
+        return None;
+    }
+    let now = Instant::now();
+    {
+        let guard = DRIVE_CACHE.lock().unwrap();
+        if let Some(table) = guard.as_ref()
+            && let (cached, Some(ts)) = &table[idx]
+            && now.saturating_duration_since(*ts) < DRIVE_TTL
+        {
+            return cached.clone();
+        }
+    }
 
     let name = [u16::from(letter), u16::from(b':'), 0];
     let mut target = [0u16; 512];
     let len = unsafe { QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(&mut target)) };
     // A multi-string; the first entry is the current target.
     let first = target[..len as usize].split(|&c| c == 0).next()?;
-    (!first.is_empty()).then(|| String::from_utf16_lossy(first))
+    let resolved = (!first.is_empty()).then(|| String::from_utf16_lossy(first));
+
+    let mut guard = DRIVE_CACHE.lock().unwrap();
+    let table = guard.get_or_insert_with(|| std::array::from_fn(|_| (None, None)));
+    table[idx] = (resolved.clone(), Some(now));
+    resolved
 }
 
 /// Development builds on Unix have no drive letters: every letter maps to
@@ -297,7 +329,12 @@ fn open_without_reparse(native_path: &str) -> LocalFileStat {
             (FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT).0,
         )
     };
-    if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND {
+    // STATUS_DELETE_PENDING (0xC0000056): file is marked for deletion and gone.
+    const STATUS_DELETE_PENDING: i32 = 0xC000_0056_u32 as i32;
+    if status == STATUS_OBJECT_NAME_NOT_FOUND
+        || status == STATUS_OBJECT_PATH_NOT_FOUND
+        || status.0 == STATUS_DELETE_PENDING
+    {
         return LocalFileStat::Missing;
     }
     if status.0 < 0 {
@@ -483,19 +520,24 @@ impl ProcessCache {
             for &(pid, kernel_time, user_time, create_time, io_read, io_write) in updates {
                 let entry = cache.entry(pid).or_default();
                 // Detect PID reuse: if create_time changed, invalidate static fields
-                if entry.create_time != 0 && entry.create_time != create_time {
+                let pid_reused = entry.io_initialized && entry.create_time != create_time;
+                if pid_reused {
                     entry.user = None;
                     entry.is_elevated = None;
                     entry.arch = None;
                     entry.exe_path = None;
+                    entry.command_line = None;
                     entry.efficiency_mode = None;
                     entry.efficiency_updated = None;
                     entry.query_failed_at = None;
                     entry.prev_io_read = 0;
                     entry.prev_io_write = 0;
+                    entry.io_initialized = false;
                 }
-                // First appearance (new PID or PID reuse): rate = 0, not a delta
-                let is_first = entry.create_time == 0 || entry.create_time != create_time;
+                // First appearance (new PID or PID reuse): rate = 0, not a delta.
+                // Uses `io_initialized` instead of `create_time == 0` so PID 4
+                // (`System`, which has `create_time == 0`) reports real I/O rates.
+                let is_first = !entry.io_initialized;
                 let elapsed = now
                     .saturating_duration_since(entry.io_updated)
                     .as_secs_f64();
@@ -518,7 +560,98 @@ impl ProcessCache {
                 entry.prev_io_read = io_read;
                 entry.prev_io_write = io_write;
                 entry.io_updated = now;
+                entry.io_initialized = true;
             }
+        }
+    }
+
+    /// Fused single-write-lock pass computing both CPU% and I/O rates in one
+    /// HashMap lookup per process (replaces separate read-lock + write-lock passes).
+    #[cfg(windows)]
+    pub fn update_and_compute_rates(
+        &self,
+        list: &super::native::SystemProcessList<'_>,
+        cpu_capacity_delta: u64,
+        max_cpu_percent: f32,
+        cpu_percentages: &mut HashMap<u32, f32>,
+        io_rates: &mut HashMap<u32, (u64, u64)>,
+    ) {
+        let now = Instant::now();
+        cpu_percentages.clear();
+        io_rates.clear();
+        let Ok(mut cache) = self.entries.write() else {
+            return;
+        };
+        for proc in list.iter() {
+            let pid = proc.pid();
+            let create_time = proc.create_time();
+            if pid == 0 {
+                cpu_percentages.insert(0, 0.0);
+                continue;
+            }
+            let kernel_time = proc.kernel_time();
+            let user_time = proc.user_time();
+            let io_read = proc.read_bytes();
+            let io_write = proc.write_bytes();
+
+            let entry = cache.entry(pid).or_default();
+            let pid_reused = entry.io_initialized && entry.create_time != create_time;
+            if pid_reused {
+                entry.user = None;
+                entry.is_elevated = None;
+                entry.arch = None;
+                entry.exe_path = None;
+                entry.command_line = None;
+                entry.efficiency_mode = None;
+                entry.efficiency_updated = None;
+                entry.query_failed_at = None;
+                entry.prev_io_read = 0;
+                entry.prev_io_write = 0;
+                entry.io_initialized = false;
+            }
+
+            let is_first = !entry.io_initialized;
+            let cpu_percent = if !is_first
+                && entry.create_time == create_time
+                && now > entry.cpu_time_updated
+                && cpu_capacity_delta > 0
+            {
+                let total_time = kernel_time.saturating_add(user_time);
+                let prev_total = entry.kernel_time.saturating_add(entry.user_time);
+                let time_delta = total_time.saturating_sub(prev_total);
+                super::process_cpu_percentage_capped(
+                    time_delta,
+                    cpu_capacity_delta,
+                    max_cpu_percent,
+                )
+            } else {
+                0.0
+            };
+            cpu_percentages.insert(pid, cpu_percent);
+
+            let elapsed = now
+                .saturating_duration_since(entry.io_updated)
+                .as_secs_f64();
+            let read_rate = if is_first || elapsed <= 0.0 {
+                0
+            } else {
+                (io_read.saturating_sub(entry.prev_io_read) as f64 / elapsed) as u64
+            };
+            let write_rate = if is_first || elapsed <= 0.0 {
+                0
+            } else {
+                (io_write.saturating_sub(entry.prev_io_write) as f64 / elapsed) as u64
+            };
+            io_rates.insert(pid, (read_rate, write_rate));
+
+            entry.create_time = create_time;
+            entry.kernel_time = kernel_time;
+            entry.user_time = user_time;
+            entry.cpu_time_updated = now;
+            entry.prev_io_read = io_read;
+            entry.prev_io_write = io_write;
+            entry.io_updated = now;
+            entry.io_initialized = true;
         }
     }
 
@@ -557,6 +690,54 @@ impl ProcessCache {
         start_time_100ns: u64,
     ) -> (bool, bool) {
         self.check_exe_status_impl(exe_path, start_time_100ns, Instant::now(), true, true)
+    }
+
+    /// Batched staggered exe-status refresh: takes a single `RwLock::read()`
+    /// across all processes (instead of N locks + N `Instant::now()` calls per
+    /// tick) and only stats due/missed entries within the tick budget.
+    #[cfg(windows)]
+    pub fn check_exe_status_batch(&self, processes: &mut [super::ProcessInfo]) {
+        let now = Instant::now();
+        let mut due_indices: Vec<usize> = Vec::new();
+        if let Ok(cache) = self.exe_status.read() {
+            for (idx, proc) in processes.iter_mut().enumerate() {
+                if proc.exe_path.is_empty() {
+                    proc.exe_updated = false;
+                    proc.exe_deleted = false;
+                    continue;
+                }
+                if let Some(entry) = cache
+                    .map
+                    .get(&*proc.exe_path)
+                    .and_then(|by_start| by_start.get(&proc.create_time_100ns))
+                {
+                    proc.exe_updated = entry.updated;
+                    proc.exe_deleted = entry.deleted;
+                    if !exe_entry_is_fresh(entry, now) {
+                        due_indices.push(idx);
+                    }
+                } else {
+                    proc.exe_updated = false;
+                    proc.exe_deleted = false;
+                    due_indices.push(idx);
+                }
+            }
+        }
+        for idx in due_indices {
+            if !self.take_exe_budget() {
+                break;
+            }
+            let proc = &mut processes[idx];
+            let (updated, deleted) = self.check_exe_status_impl(
+                &proc.exe_path,
+                proc.create_time_100ns,
+                now,
+                true,
+                false,
+            );
+            proc.exe_updated = updated;
+            proc.exe_deleted = deleted;
+        }
     }
 
     /// [`ProcessCache::check_exe_status`] evaluated at an explicit instant,
@@ -1367,5 +1548,18 @@ mod tests {
         enforce_exe_cache_limit(&mut state.map, &mut state.len, past_grace, 0);
         assert_eq!(state.len, 0);
         assert!(state.map.is_empty());
+    }
+
+    #[test]
+    fn pid_4_zero_create_time_reports_io_rates() {
+        let cache = ProcessCache::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        // First tick: baseline only (rate = 0).
+        let r0 = cache.update_times_batch_at(&[(4, 100, 50, 0, 10_000, 20_000)], t0);
+        assert_eq!(r0.get(&4), Some(&(0, 0)));
+        // Second tick: delta over 2s should produce real non-zero rates even though create_time == 0.
+        let r1 = cache.update_times_batch_at(&[(4, 200, 100, 0, 14_000, 30_000)], t1);
+        assert_eq!(r1.get(&4), Some(&(2_000, 5_000)));
     }
 }

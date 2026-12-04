@@ -34,12 +34,20 @@ pub(super) fn pooled_str(text: &str) -> String {
     s
 }
 
+/// Maximum number of pooled strings retained per thread.
+const MAX_POOL_LEN: usize = 256;
+/// Drop unusually large strings instead of pinning their heap allocation forever.
+const MAX_POOLED_STRING_CAP: usize = 512;
+
 /// Hand painted spans' owned strings back to the pool and empty the vector.
 pub(super) fn recycle_spans(spans: &mut Vec<Span<'_>>) {
     STRING_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         for span in spans.drain(..) {
-            if let Cow::Owned(mut text) = span.content {
+            if let Cow::Owned(mut text) = span.content
+                && pool.len() < MAX_POOL_LEN
+                && text.capacity() <= MAX_POOLED_STRING_CAP
+            {
                 text.clear();
                 pool.push(text);
             }

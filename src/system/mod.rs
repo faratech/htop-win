@@ -45,6 +45,8 @@ mod d3dkmt {
 
     pub fn set_gpu_process_stats_enabled(_enabled: bool) {}
     pub fn set_npu_process_stats_enabled(_enabled: bool) {}
+    pub fn set_gpu_full_sweep(_full: bool) {}
+    pub fn set_gpu_viewport_pids(_pids: Vec<(u32, u64)>) {}
     pub fn set_gpu_selection(_name: Option<&str>) {}
     pub fn gpu_names() -> Vec<String> {
         Vec::new()
@@ -74,7 +76,8 @@ mod process;
 pub use cpu::{CpuInfo, debug_dump as cpu_debug_dump};
 pub use d3dkmt::{
     GpuInfo, NpuInfo, debug_dump as gpu_debug_dump, gpu_names, has_tracked_adapters,
-    set_gpu_process_stats_enabled, set_gpu_selection, set_npu_process_stats_enabled,
+    set_gpu_full_sweep, set_gpu_process_stats_enabled, set_gpu_selection, set_gpu_viewport_pids,
+    set_npu_process_stats_enabled,
 };
 pub use memory::{MemoryInfo, format_bytes, push_bytes};
 // Part of the library API (used by tests/visual_test.rs); the binary target
@@ -86,8 +89,8 @@ pub use process::{
     ProcessEnrichmentRequirements, ProcessIdentity, ProcessInfo, apply_cached_metadata,
     enable_debug_privilege, enrich_processes, enrich_processes_at, enrich_processes_for,
     get_process_affinity, get_process_exe_path, get_process_io_counters,
-    hydrate_processes_from_cache, kill_process, set_efficiency_mode, set_priority_class,
-    set_process_affinity,
+    hydrate_processes_from_cache, kill_process, resume_process, set_efficiency_mode,
+    set_priority_class, set_process_affinity, suspend_process,
 };
 
 /// System metrics
@@ -263,13 +266,31 @@ fn tick_processor_count(previous: usize, enumerated: usize) -> usize {
     }
 }
 
+/// Irix mode (true, Linux htop default): 100% = 1 logical CPU, up to N * 100%.
+/// Solaris mode (false): 100% = all logical CPUs combined.
+static IRIX_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_irix_mode(enabled: bool) {
+    IRIX_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn irix_mode() -> bool {
+    IRIX_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+#[cfg(test)]
+fn process_cpu_percentage(time_delta: u64, capacity_delta: u64) -> f32 {
+    process_cpu_percentage_capped(time_delta, capacity_delta, 100.0)
+}
+
 #[inline]
 #[cfg_attr(not(windows), allow(dead_code))]
-fn process_cpu_percentage(time_delta: u64, capacity_delta: u64) -> f32 {
+fn process_cpu_percentage_capped(time_delta: u64, capacity_delta: u64, max_percent: f32) -> f32 {
     if capacity_delta == 0 {
         0.0
     } else {
-        ((time_delta as f64 / capacity_delta as f64 * 100.0) as f32).clamp(0.0, 100.0)
+        ((time_delta as f64 / capacity_delta as f64 * 100.0) as f32).clamp(0.0, max_percent)
     }
 }
 
@@ -370,9 +391,15 @@ fn get_network_stats() -> bool {
             let mut interfaces = cell.borrow_mut();
             interfaces.clear();
             for entry in entries {
-                // Skip loopback and non-operational interfaces. Omitting a down
-                // interface also discards its baseline so reconnecting starts at 0.
-                if entry.OperStatus == IfOperStatusUp && entry.Type != IF_TYPE_SOFTWARE_LOOPBACK {
+                // Skip loopback, non-operational, and NDIS Lightweight Filter
+                // pseudo-interfaces (bit 2 of InterfaceAndOperStatusFlags is
+                // `FilterInterface`, which otherwise double/triple-counts traffic
+                // stacked on top of physical NICs).
+                let is_filter = (entry.InterfaceAndOperStatusFlags._bitfield & 0x04) != 0;
+                if entry.OperStatus == IfOperStatusUp
+                    && entry.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                    && !is_filter
+                {
                     interfaces.insert(
                         entry.InterfaceLuid.Value,
                         NetworkCounters {
@@ -455,13 +482,18 @@ impl SystemMetrics {
         self.refresh_with(false);
     }
 
-    /// Set up the CPU counters and take their priming sample (see
-    /// [`Self::refresh_initial`]), so the next refresh reports real rates.
-    /// Skipped while CPU collection is gated off; enabling it later primes on
-    /// that first refresh, as before.
-    pub fn prime_cpu(&self) {
-        if COLLECT_GATES.load(std::sync::atomic::Ordering::Relaxed) & collect_gates::CPU != 0 {
+    /// Set up the CPU counters and initial GPU/NPU adapter enumeration after
+    /// the first frame is published, so startup is never blocked by D3DKMT
+    /// adapter probing.
+    pub fn prime_cpu(&mut self) {
+        let gates = COLLECT_GATES.load(std::sync::atomic::Ordering::Relaxed);
+        if gates & collect_gates::CPU != 0 {
             cpu::prime_counters();
+        }
+        if gates & (collect_gates::GPU | collect_gates::NPU) != 0 {
+            let adapters = d3dkmt::refresh();
+            self.gpu = adapters.gpu;
+            self.npu = adapters.npu;
         }
     }
 
@@ -530,8 +562,9 @@ impl SystemMetrics {
             self.update_battery();
         }
 
-        // Update GPU/NPU metrics (no-op on machines without tracked adapters)
-        if gates & (collect_gates::GPU | collect_gates::NPU) != 0 {
+        // Update GPU/NPU metrics (skipped on initial frame so startup isn't
+        // blocked by full D3DKMT adapter enumeration; primed right after in `prime_cpu`).
+        if sample_cpu && gates & (collect_gates::GPU | collect_gates::NPU) != 0 {
             let adapters = d3dkmt::refresh();
             self.gpu = adapters.gpu;
             self.npu = adapters.npu;
@@ -564,8 +597,9 @@ impl SystemMetrics {
                     } else {
                         self.battery_percent = None; // No battery or unknown
                     }
-                    // AC power connected means charging or full
-                    self.battery_charging = status.ACLineStatus == 1;
+                    // BATTERY_FLAG_CHARGING (8) distinguishes actively charging
+                    // from plugged-in-and-full or no-battery desktop hosts.
+                    self.battery_charging = (status.BatteryFlag & 8) != 0;
                 }
             }
         }
@@ -595,21 +629,38 @@ impl SystemMetrics {
                 self.logical_processor_count,
                 active_logical_processor_count(),
             );
-            let cpu_capacity = cpu_capacity_100ns(
-                now.duration_since(self.last_native_refresh),
-                self.logical_processor_count,
-            );
+            let elapsed = now.duration_since(self.last_native_refresh);
+            let (cpu_capacity, max_cpu_percent) = if irix_mode() {
+                (
+                    cpu_capacity_100ns(elapsed, 1),
+                    (self.logical_processor_count as f32) * 100.0,
+                )
+            } else {
+                (
+                    cpu_capacity_100ns(elapsed, self.logical_processor_count),
+                    100.0,
+                )
+            };
             self.last_native_refresh = now;
 
-            // First pass: calculate process and cumulative I/O totals.
+            // First pass: calculate process, state, thread, and cumulative I/O totals.
             let mut tasks_total = 0;
+            let mut tasks_running = 0;
+            let mut tasks_sleeping = 0;
             let mut threads_total = 0;
             let mut total_disk_read: u64 = 0;
             let mut total_disk_write: u64 = 0;
 
             for proc in proc_list.iter() {
-                tasks_total += usize::from(is_displayed_task(proc.pid()));
-                threads_total += proc.thread_count() as usize;
+                if is_displayed_task(proc.pid()) {
+                    tasks_total += 1;
+                    threads_total += proc.thread_count() as usize;
+                    if proc.status() == b'R' {
+                        tasks_running += 1;
+                    } else {
+                        tasks_sleeping += 1;
+                    }
+                }
                 total_disk_read = total_disk_read.saturating_add(proc.read_bytes());
                 total_disk_write = total_disk_write.saturating_add(proc.write_bytes());
             }
@@ -621,14 +672,12 @@ impl SystemMetrics {
 
             // Get CPU percentages and I/O rates based on cache deltas
             // (fills thread-local rate tables; read back via with_process_rates)
-            calculate_process_rates(&proc_list, cpu_capacity);
+            calculate_process_rates(&proc_list, cpu_capacity, max_cpu_percent);
 
-            // Update global stats
+            // Update global stats from real inline SYSTEM_THREAD_INFORMATION states.
             self.tasks_total = tasks_total;
-            // Windows doesn't expose per-process running/sleeping state like Linux.
-            // Exclude System Idle Process (PID 0) from task count; don't fabricate sleep counts.
-            self.tasks_running = 0;
-            self.tasks_sleeping = 0;
+            self.tasks_running = tasks_running;
+            self.tasks_sleeping = tasks_sleeping;
             self.threads_total = threads_total;
 
             (self.disk_read_rate, self.disk_write_rate) =
@@ -654,16 +703,24 @@ impl SystemMetrics {
                 alive.clear();
                 alive.resize(processes.len(), false);
 
-                // Per-process GPU/NPU stats (empty unless the hardware exists and
-                // one of its columns is currently visible or sorted). Skip allocating
-                // the all-PIDs vector on the common path where stats are disabled;
-                // still call process_stats(&[]) so its gate-change bookkeeping runs.
+                // Per-process GPU/NPU stats: when sorting by GPU/NPU, sweep all
+                // processes; otherwise only query the ~25-50 visible viewport PIDs
+                // pushed by the UI (~10x fewer D3DKMT syscalls per tick).
                 let adapter_stats = if d3dkmt::process_stats_enabled() {
-                    let pids: Vec<(u32, u64)> = proc_list
-                        .iter()
-                        .map(|p| (p.pid(), p.create_time()))
-                        .collect();
-                    d3dkmt::process_stats(&pids)
+                    thread_local! {
+                        static D3DKMT_PIDS_SCRATCH: std::cell::RefCell<Vec<(u32, u64)>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    D3DKMT_PIDS_SCRATCH.with(|cell| {
+                        let mut pids = cell.borrow_mut();
+                        if d3dkmt::gpu_full_sweep_enabled() {
+                            pids.clear();
+                            pids.extend(proc_list.iter().map(|p| (p.pid(), p.create_time())));
+                        } else {
+                            d3dkmt::copy_gpu_viewport_pids(&mut pids);
+                        }
+                        d3dkmt::process_stats(&pids)
+                    })
                 } else {
                     d3dkmt::process_stats(&[])
                 };
@@ -735,6 +792,10 @@ impl SystemMetrics {
                     keep
                 });
             });
+
+            // Batched staggered exe-status check: 1 RwLock::read() for all
+            // live processes instead of N individual locks per tick.
+            CACHE.check_exe_status_batch(processes);
 
             // Append new processes (append drains the vec but keeps its
             // capacity in the thread-local for the next tick)

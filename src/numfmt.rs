@@ -28,9 +28,13 @@ fn round_half_even_div(num: u128, d: u32) -> u128 {
 
 /// `value * mul` (mul < 128), rounded to an integer, ties to even — computed
 /// from the f64 bit decomposition so no double rounding can occur.
+/// Non-finite and non-positive values clamp to 0; out-of-range magnitudes
+/// saturate to `u128::MAX` instead of overflowing.
 fn exact_scaled(value: f64, mul: u64) -> u128 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
     let bits = value.to_bits();
-    debug_assert!(bits >> 63 == 0, "exact_scaled: negative {value}");
     let mantissa = bits & ((1u64 << 52) - 1);
     let biased = ((bits >> 52) & 0x7FF) as i32;
     let (m, e): (u128, i32) = if biased == 0 {
@@ -40,8 +44,12 @@ fn exact_scaled(value: f64, mul: u64) -> u128 {
     };
     let num = m * u128::from(mul);
     if e >= 0 {
-        debug_assert!(e < 100, "exact_scaled: {value} out of domain");
-        num << e.min(100)
+        let shift = e as u32;
+        if shift >= 128 || num > (u128::MAX >> shift) {
+            u128::MAX
+        } else {
+            num << shift
+        }
     } else {
         round_half_even_div(num, (-e) as u32)
     }
@@ -49,15 +57,9 @@ fn exact_scaled(value: f64, mul: u64) -> u128 {
 
 /// `format!("{:width$.1}", value)` for finite `value >= 0`, via integer math.
 pub(crate) fn tenths_str(value: impl Into<f64>, width: usize) -> String {
-    let value = value.into();
-    debug_assert!(value >= 0.0 && value.is_finite(), "tenths_str: {value}");
-    let tenths = exact_scaled(value, 10);
-    let body = format!("{}.{}", tenths / 10, tenths % 10);
-    if body.len() >= width {
-        body
-    } else {
-        format!("{}{body}", " ".repeat(width - body.len()))
-    }
+    let mut buf = String::with_capacity(width.max(8));
+    push_tenths(&mut buf, value, width);
+    buf
 }
 
 /// [`tenths_str`] writing into a caller-owned (pooled) string.
@@ -69,7 +71,6 @@ pub(crate) fn tenths_into(buf: &mut String, value: impl Into<f64>, width: usize)
 /// [`tenths_str`] appended to `buf`.
 pub(crate) fn push_tenths(buf: &mut String, value: impl Into<f64>, width: usize) {
     let value = value.into();
-    debug_assert!(value >= 0.0 && value.is_finite(), "push_tenths: {value}");
     let tenths = exact_scaled(value, 10);
     let whole = tenths / 10;
     let digits_len = usize::from(whole == 0)
@@ -91,7 +92,6 @@ pub(crate) fn push_tenths(buf: &mut String, value: impl Into<f64>, width: usize)
 #[cfg(test)]
 pub(crate) fn round0_str(value: impl Into<f64>) -> String {
     let value = value.into();
-    debug_assert!(value >= 0.0 && value.is_finite(), "round0_str: {value}");
     format!("{}", exact_scaled(value, 1))
 }
 
@@ -308,5 +308,16 @@ mod bytes_tests {
             checked += 1;
         }
         assert!(checked > 20_000);
+    }
+
+    #[test]
+    fn exact_scaled_handles_non_finite_negative_and_huge() {
+        assert_eq!(super::exact_scaled(f64::NAN, 10), 0);
+        assert_eq!(super::exact_scaled(f64::INFINITY, 10), 0);
+        assert_eq!(super::exact_scaled(f64::NEG_INFINITY, 10), 0);
+        assert_eq!(super::exact_scaled(-42.5, 10), 0);
+        assert_eq!(super::exact_scaled(1e100, 10), u128::MAX);
+        assert_eq!(super::tenths_str(f64::NAN, 5), "  0.0");
+        assert_eq!(super::tenths_str(-1.5, 0), "0.0");
     }
 }

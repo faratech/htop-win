@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -13,10 +13,10 @@ use windows::Win32::Foundation::{
 #[cfg(windows)]
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
     WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -358,7 +358,10 @@ fn validate_pe_executable(body: &[u8]) -> Result<(), String> {
     }
     // The PE signature lives at the offset stored in e_lfanew (u32 LE at 0x3C)
     let e_lfanew = u32::from_le_bytes([body[0x3c], body[0x3d], body[0x3e], body[0x3f]]) as usize;
-    match body.get(e_lfanew..e_lfanew + 6) {
+    let pe_end = e_lfanew
+        .checked_add(6)
+        .ok_or_else(|| "invalid PE header offset".to_string())?;
+    match body.get(e_lfanew..pe_end) {
         Some(sig) if &sig[..4] == b"PE\0\0" => Ok(()),
         _ => Err("missing PE signature".into()),
     }
@@ -367,10 +370,61 @@ fn validate_pe_executable(body: &[u8]) -> Result<(), String> {
 fn pe_machine(body: &[u8]) -> Result<u16, String> {
     validate_pe_executable(body)?;
     let e_lfanew = u32::from_le_bytes([body[0x3c], body[0x3d], body[0x3e], body[0x3f]]) as usize;
+    let machine_start = e_lfanew
+        .checked_add(4)
+        .ok_or_else(|| "invalid PE header offset".to_string())?;
+    let machine_end = e_lfanew
+        .checked_add(6)
+        .ok_or_else(|| "invalid PE header offset".to_string())?;
     let machine = body
-        .get(e_lfanew + 4..e_lfanew + 6)
+        .get(machine_start..machine_end)
         .ok_or_else(|| "missing PE machine field".to_string())?;
     Ok(u16::from_le_bytes([machine[0], machine[1]]))
+}
+
+/// Validate a pending PE file on disk by reading only its DOS/PE headers
+/// instead of loading the entire executable into memory on startup.
+fn validate_target_pe_file(path: &Path) -> Result<(), String> {
+    let mut file =
+        File::open(path).map_err(|error| format!("failed to read pending update: {error}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect pending update: {error}"))?
+        .len();
+    if file_len < MIN_UPDATE_SIZE as u64 {
+        return Err(format!("file too small ({file_len} bytes) to be htop-win"));
+    }
+    let mut dos_header = [0u8; 0x40];
+    file.read_exact(&mut dos_header)
+        .map_err(|error| format!("failed to read DOS header: {error}"))?;
+    if &dos_header[0..2] != b"MZ" {
+        return Err("missing MZ header (not a Windows executable)".into());
+    }
+    let e_lfanew = u32::from_le_bytes([
+        dos_header[0x3c],
+        dos_header[0x3d],
+        dos_header[0x3e],
+        dos_header[0x3f],
+    ]) as u64;
+    if e_lfanew.checked_add(6).is_none_or(|end| end > file_len) {
+        return Err("missing PE signature".into());
+    }
+    file.seek(io::SeekFrom::Start(e_lfanew))
+        .map_err(|error| format!("failed to seek to PE header: {error}"))?;
+    let mut pe_header = [0u8; 6];
+    file.read_exact(&mut pe_header)
+        .map_err(|error| format!("failed to read PE header: {error}"))?;
+    if &pe_header[..4] != b"PE\0\0" {
+        return Err("missing PE signature".into());
+    }
+    let machine = u16::from_le_bytes([pe_header[4], pe_header[5]]);
+    if machine != target_machine() {
+        return Err(format!(
+            "wrong executable architecture (0x{machine:04x}, expected 0x{:04x})",
+            target_machine()
+        ));
+    }
+    Ok(())
 }
 
 fn target_arch() -> &'static str {
@@ -569,7 +623,7 @@ unsafe fn cert_subject(
         return Err("signing certificate has no CERT_INFO".into());
     }
     let blob = unsafe { (*info).Subject };
-    let encoded = unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) };
+    let encoded = unsafe { raw_slice(blob.pbData, blob.cbData) };
     let decode_error =
         |error: windows::core::Error| format!("cannot decode certificate subject: {error}");
     let mut size = 0u32;
@@ -585,6 +639,9 @@ unsafe fn cert_subject(
         )
     }
     .map_err(decode_error)?;
+    if (size as usize) < std::mem::size_of::<CERT_NAME_INFO>() {
+        return Err("decoded certificate subject buffer too small".into());
+    }
     // u64 storage keeps the decoded structures aligned.
     let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
     unsafe {
@@ -599,6 +656,9 @@ unsafe fn cert_subject(
         )
     }
     .map_err(decode_error)?;
+    if (size as usize) < std::mem::size_of::<CERT_NAME_INFO>() {
+        return Err("decoded certificate subject truncated".into());
+    }
 
     let name = unsafe { &*buffer.as_ptr().cast::<CERT_NAME_INFO>() };
     let mut subject = Subject::new();
@@ -644,9 +704,15 @@ unsafe fn cert_extended_key_usages(
     let flags = CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG.0;
     let mut size = 0u32;
     unsafe { CertGetEnhancedKeyUsage(cert, flags, None, &mut size) }.map_err(read_error)?;
+    if (size as usize) < std::mem::size_of::<CTL_USAGE>() {
+        return Err("signing certificate EKU buffer too small".into());
+    }
     let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
     unsafe { CertGetEnhancedKeyUsage(cert, flags, Some(buffer.as_mut_ptr().cast()), &mut size) }
         .map_err(read_error)?;
+    if (size as usize) < std::mem::size_of::<CTL_USAGE>() {
+        return Err("signing certificate EKU buffer truncated".into());
+    }
     let usage = unsafe { &*buffer.as_ptr().cast::<CTL_USAGE>() };
     unsafe { raw_slice(usage.rgpszUsageIdentifier, usage.cUsageIdentifier) }
         .iter()
@@ -748,9 +814,9 @@ fn install_verified_update(
     revocation: RevocationCheck,
     rule: VersionRule<'_>,
 ) -> Result<(), String> {
-    let verified = open_verified_update(update_file, revocation, rule)
+    let mut verified = open_verified_update(update_file, revocation, rule)
         .map_err(|error| format!("update rejected: {error}"))?;
-    let installed = install_update_file(update_file, target_path)
+    let installed = install_verified_file(&mut verified, target_path)
         .map_err(|error| format!("installation failed: {error}"));
     drop(verified);
     installed
@@ -797,10 +863,8 @@ fn read_update_metadata(path: &Path) -> Result<String, String> {
     if parse_version(version).is_none() {
         return Err(format!("update metadata has invalid SemVer: {version}"));
     }
-    if !metadata
-        .lines()
-        .any(|line| line == format!("arch={}", target_arch()))
-    {
+    let expected_arch = format!("arch={}", target_arch());
+    if !metadata.lines().any(|line| line == expected_arch) {
         return Err(format!(
             "update metadata architecture does not match {}",
             target_arch()
@@ -887,9 +951,7 @@ fn stage_pending_update_in(
 
 fn validate_pending_pair(update_path: &Path, metadata_path: &Path) -> Result<String, String> {
     let version = read_update_metadata(metadata_path)?;
-    let body =
-        fs::read(update_path).map_err(|error| format!("failed to read pending update: {error}"))?;
-    validate_target_pe_executable(&body)
+    validate_target_pe_file(update_path)
         .map_err(|error| format!("pending update rejected: {error}"))?;
     Ok(version)
 }
@@ -986,16 +1048,15 @@ struct UpdateLock {
 }
 
 fn update_mutex_name() -> Vec<u16> {
-    // Global namespace covers console/RDP sessions. Hash the per-user temp
-    // path so unrelated users do not contend for, or need access to, the same
-    // kernel object.
+    // Local namespace is scoped to the current user session, avoiding cross-user
+    // Global\ squatting and elevated/non-elevated DACL collisions.
     let mut hash = 0xcbf29ce484222325u64;
     let lock_identity = get_install_path().unwrap_or_else(|_| std::env::temp_dir());
     for byte in lock_identity.to_string_lossy().to_lowercase().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("Global\\htop-win-update-{hash:016x}")
+    format!("Local\\htop-win-update-{hash:016x}")
         .encode_utf16()
         .chain(Some(0))
         .collect()
@@ -1058,9 +1119,14 @@ impl Drop for HandleGuard {
     }
 }
 
-/// Native HTTP GET using WinHTTP (no PowerShell, no extra deps)
+/// Max bytes allowed for GitHub release API JSON responses (2 MiB).
+const MAX_GITHUB_API_BYTES: usize = 2 * 1024 * 1024;
+/// Max bytes allowed for downloaded update binaries (64 MiB).
+const MAX_UPDATE_BINARY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Native HTTPS GET using WinHTTP (no PowerShell, no extra deps)
 #[cfg(windows)]
-fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn native_http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use std::ffi::c_void;
 
     unsafe {
@@ -1076,6 +1142,8 @@ fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             return Err(format!("WinHttpOpen failed: {:?}", GetLastError()).into());
         }
         let _session_guard = HandleGuard(session);
+        // Bound DNS resolve / connect / send / receive so stalled hosts cannot hang forever.
+        let _ = WinHttpSetTimeouts(session, 10_000, 10_000, 15_000, 30_000);
 
         // 2. Crack URL
         let mut host_name = vec![0u16; 256];
@@ -1094,6 +1162,9 @@ fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         if WinHttpCrackUrl(&url_wide, 0, &mut components).is_err() {
             return Err(format!("WinHttpCrackUrl failed: {:?}", GetLastError()).into());
         }
+        if components.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+            return Err("refusing non-HTTPS update URL".into());
+        }
 
         // 3. Connect
         let connect = WinHttpConnect(
@@ -1107,12 +1178,7 @@ fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         }
         let _connect_guard = HandleGuard(connect);
 
-        // 4. Open Request
-        let flags = if components.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS {
-            WINHTTP_FLAG_SECURE
-        } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        };
+        // 4. Open Request (always TLS)
         let request = WinHttpOpenRequest(
             connect,
             w!("GET"),
@@ -1120,7 +1186,7 @@ fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             None,
             None,
             std::ptr::null(), // Accept types
-            flags,
+            WINHTTP_FLAG_SECURE,
         );
         if request.is_null() {
             return Err(format!("WinHttpOpenRequest failed: {:?}", GetLastError()).into());
@@ -1159,8 +1225,33 @@ fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             return Err(format!("HTTP request failed with status {}", status_code).into());
         }
 
+        // 6c. Pre-allocate from Content-Length when available, and fail fast if oversized.
+        let mut content_length: u32 = 0;
+        let mut cl_len = std::mem::size_of::<u32>() as u32;
+        let initial_cap = if WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut content_length as *mut u32 as *mut c_void),
+            &mut cl_len,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+        {
+            let cl = content_length as usize;
+            if cl > max_bytes {
+                return Err(format!(
+                    "HTTP response Content-Length ({cl} bytes) exceeds limit ({max_bytes} bytes)"
+                )
+                .into());
+            }
+            cl
+        } else {
+            0
+        };
+
         // 7. Read Data
-        let mut body = Vec::new();
+        let mut body = Vec::with_capacity(initial_cap);
         let mut buffer = vec![0u8; 8192];
         let mut bytes_read = 0;
 
@@ -1195,6 +1286,9 @@ fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
                 break;
             }
 
+            if body.len().saturating_add(read_now as usize) > max_bytes {
+                return Err(format!("HTTP response exceeded limit ({max_bytes} bytes)").into());
+            }
             body.extend_from_slice(&buffer[..read_now as usize]);
         }
 
@@ -1204,7 +1298,7 @@ fn native_http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 
 // Fallback for non-windows (though we really only target windows)
 #[cfg(not(windows))]
-fn native_http_get(_url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn native_http_get(_url: &str, _max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Err("Not supported on non-Windows".into())
 }
 
@@ -1220,16 +1314,19 @@ pub fn get_latest_release() -> Result<(String, String), Box<dyn std::error::Erro
     );
 
     // Fetch JSON from GitHub API
-    let body = native_http_get(&url)?;
+    let body = native_http_get(&url, MAX_GITHUB_API_BYTES)?;
     let json_text = String::from_utf8(body).map_err(|_| "GitHub API returned invalid UTF-8")?;
 
-    // Parse JSON manually to avoid complex deps
-    // We look for "tag_name": "vX.Y.Z"
-    let release_tag = json_text
-        .split("\"tag_name\"")
-        .nth(1)
-        .and_then(|s| s.split(':').nth(1))
-        .and_then(|s| s.split("\"").nth(1))
+    let root = crate::json::parse(&json_text).ok_or_else(|| {
+        format!(
+            "Failed to parse GitHub API JSON response (body length: {} bytes)",
+            json_text.len()
+        )
+    })?;
+
+    let release_tag = root
+        .get("tag_name")
+        .and_then(|v| v.as_str())
         .ok_or_else(|| {
             format!(
                 "Failed to parse tag_name from GitHub API response (body length: {} bytes)",
@@ -1248,25 +1345,20 @@ pub fn get_latest_release() -> Result<(String, String), Box<dyn std::error::Erro
     let target_arch = target_arch();
     let target_suffix = format!("htop-win-{}.exe", target_arch);
 
-    // Find asset URL
-    // Look for "browser_download_url": "..." that ends with target_suffix
-    // Note: Can't split on ':' because URLs contain "https:"
-    let mut download_url = String::new();
-    for part in json_text.split("\"browser_download_url\"") {
-        // Part starts with: ": "https://..." or similar
-        // Extract the first quoted string after the colon-space separator
-        if let Some(after_colon) = part.split_once(':') {
-            // after_colon.1 is everything after the first ':', e.g. ' "https://...foo.exe",...'
-            let rest = after_colon.1.trim();
-            if rest.starts_with('"')
-                && let Some(url) = rest[1..].split('"').next()
-                && url.ends_with(&target_suffix)
-            {
-                download_url = url.to_string();
-                break;
-            }
-        }
-    }
+    let download_url = root
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|asset| {
+                let url = asset.get("browser_download_url")?.as_str()?;
+                if url.starts_with("https://") && url.ends_with(&target_suffix) {
+                    Some(url.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
 
     if version.is_empty() || download_url.is_empty() {
         return Err(format!(
@@ -1313,7 +1405,7 @@ pub fn update_from_github(force: bool) -> Result<(), Box<dyn std::error::Error>>
     }
     println!("Downloading from GitHub...");
 
-    let body = native_http_get(&download_url)
+    let body = native_http_get(&download_url, MAX_UPDATE_BINARY_BYTES)
         .map_err(|error| format!("Failed to download update: {error}"))?;
 
     // Serialize publication and replacement, not the network request. A
@@ -1331,10 +1423,18 @@ pub fn update_from_github(force: bool) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// Install from an already-opened, already-verified file handle so the bytes
+/// copied to the destination are guaranteed to be the exact bytes verified
+/// (no path-reopen TOCTOU).
+fn install_verified_file(source: &mut File, target_path: &Path) -> io::Result<()> {
+    source.seek(io::SeekFrom::Start(0))?;
+    let prepared = prepare_update_file(source, target_path)?;
+    publish_prepared_update(prepared, target_path, |from, to| fs::rename(from, to))
+}
+
 fn install_update_file(update_file: &Path, target_path: &Path) -> io::Result<()> {
     let mut source = File::open(update_file)?;
-    let prepared = prepare_update_file(&mut source, target_path)?;
-    publish_prepared_update(prepared, target_path, |from, to| fs::rename(from, to))
+    install_verified_file(&mut source, target_path)
 }
 
 /// Own a complete sibling of the destination, removing it on failure unless
@@ -1388,8 +1488,10 @@ fn publish_prepared_update(
         return rename(&prepared.path, target_path);
     }
 
-    let backup_path = target_path.with_extension("exe.old");
-    let _ = fs::remove_file(&backup_path);
+    // Use a unique backup name so a still-running previous .exe.old cannot block
+    // subsequent updates with ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION.
+    let backup_path =
+        target_path.with_file_name(format!(".htop-win-old-{}.exe", unique_generation_id()));
     rename(target_path, &backup_path)?;
 
     // Windows may refuse direct replacement of a running image. Both files are
@@ -1512,7 +1614,7 @@ pub fn check_and_download_update() -> UpdateStatus {
         }
     }
 
-    let body = match native_http_get(&download_url) {
+    let body = match native_http_get(&download_url, MAX_UPDATE_BINARY_BYTES) {
         Ok(body) => body,
         Err(error) => return UpdateStatus::Failed(format!("Update download failed: {error}")),
     };
@@ -1614,7 +1716,7 @@ impl PendingUpdateOutcome {
 fn apply_pending_update_locked(current_exe: &Path) -> PendingUpdateOutcome {
     match pending_update_for_current_version() {
         Ok(Some(pending)) => {
-            let verified = match open_verified_update(
+            let mut verified = match open_verified_update(
                 &pending.path,
                 RevocationCheck::SkipAtStartup,
                 VersionRule::Release(&pending.version),
@@ -1627,7 +1729,7 @@ fn apply_pending_update_locked(current_exe: &Path) -> PendingUpdateOutcome {
                     return PendingUpdateOutcome::Incomplete(format!("update rejected: {error}"));
                 }
             };
-            let installed = install_update_file(&pending.path, current_exe);
+            let installed = install_verified_file(&mut verified, current_exe);
             drop(verified);
             match installed {
                 Ok(()) => {
@@ -1640,9 +1742,21 @@ fn apply_pending_update_locked(current_exe: &Path) -> PendingUpdateOutcome {
             }
         }
         Ok(None) => {
-            // Clean up any old backup files from previous updates.
+            // Clean up any old backup files from previous updates (legacy and unique).
             let backup_path = current_exe.with_extension("exe.old");
             let _ = fs::remove_file(&backup_path);
+            if let Some(parent) = current_exe.parent()
+                && let Ok(entries) = fs::read_dir(parent)
+            {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with(".htop-win-old-")
+                        && name.ends_with(".exe")
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
             PendingUpdateOutcome::NothingPending
         }
         Err(error) => {
@@ -2146,7 +2260,16 @@ mod tests {
         assert_eq!(calls, 3);
         assert_eq!(fs::read(&target).unwrap(), b"previous executable");
         assert!(!prepared_path.exists());
-        assert!(!target.with_extension("exe.old").exists());
+        let leftover_backups: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".htop-win-old-") && n.ends_with(".exe"))
+            })
+            .collect();
+        assert!(leftover_backups.is_empty());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2158,7 +2281,6 @@ mod tests {
         fs::write(&target, b"previous executable").unwrap();
         let prepared = prepare_update_file(&mut &b"complete replacement"[..], &target).unwrap();
         let prepared_path = prepared.path.clone();
-        let backup_path = target.with_extension("exe.old");
         let mut calls = 0;
         let error = publish_prepared_update(prepared, &target, |from, to| {
             calls += 1;
@@ -2171,6 +2293,16 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(calls, 3);
+        let backup_path = fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".htop-win-old-") && n.ends_with(".exe"))
+            })
+            .expect("expected preserved .htop-win-old-*.exe backup");
         let message = error.to_string();
         assert!(message.contains("failed to restore"), "{message}");
         assert!(

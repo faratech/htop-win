@@ -36,13 +36,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 Style::default().bg(theme.background),
             ));
         } else {
-            let key_width = key_str.len() as u16;
+            let key_width = unicode_width::UnicodeWidthStr::width(*key_str) as u16;
             let total_width = key_width + label_width + slot_gap;
 
-            // Register function key region if it's a valid F-key
-            if let Some(num) = key_num {
-                app.ui_bounds
-                    .add_function_key(*num, x_pos, area.y, total_width);
+            // Register function key region clamped to the visible footer bar
+            if let Some(num) = key_num
+                && x_pos < area.right()
+            {
+                let clamped = total_width.min(area.right().saturating_sub(x_pos));
+                app.ui_bounds.add_function_key(*num, x_pos, area.y, clamped);
             }
 
             x_pos += total_width;
@@ -51,22 +53,21 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             let is_focused = footer_focused && key_num.is_some() && key_index == focused_key_index;
             key_index += if key_num.is_some() { 1 } else { 0 };
 
-            // Use inverted colors for focused key
+            // Linux htop parity: F-key number is White on Black (FUNCTION_KEY),
+            // label is Black on Cyan (FUNCTION_BAR). Focused key inverts.
             let (key_fg, key_bg, label_fg, label_bg) = if is_focused {
-                // Highlighted/focused: invert colors
                 (
-                    theme.function_bar_bg,
-                    theme.function_bar_fg,
                     theme.selection_fg,
                     theme.selection_bg,
-                )
-            } else {
-                // Normal
-                (
-                    theme.function_bar_fg,
-                    theme.function_bar_bg,
                     theme.function_key,
                     theme.background,
+                )
+            } else {
+                (
+                    theme.function_key,
+                    theme.background,
+                    theme.function_bar_fg,
+                    theme.function_bar_bg,
                 )
             };
 
@@ -106,10 +107,16 @@ fn compute_label_width(
     function_keys: &[(Option<u8>, &'static str, &'static str)],
     available_width: u16,
 ) -> u16 {
-    // Sum of key character widths (keys with empty strings stand in for a 1-char blank).
+    // Sum of key display widths (keys with empty strings stand in for a 1-cell blank).
     let key_chars_total: u16 = function_keys
         .iter()
-        .map(|(_, k, _)| if k.is_empty() { 1u16 } else { k.len() as u16 })
+        .map(|(_, k, _)| {
+            if k.is_empty() {
+                1u16
+            } else {
+                unicode_width::UnicodeWidthStr::width(*k) as u16
+            }
+        })
         .sum();
     let slots = function_keys.len() as u16;
 
@@ -302,10 +309,10 @@ fn get_function_keys_with_num(app: &App) -> &'static [(Option<u8>, &'static str,
             (Some(3), "F3", "Search"),
             (Some(4), "F4", "Filter"),
             (Some(5), "F5", "Tree"),
-            (Some(6), "F6", "Sort"),
+            (Some(6), "F6", "SortBy"),
             (Some(7), "F7", "Nice -"),
             (Some(8), "F8", "Nice +"),
-            (Some(9), "F9", "Force"),
+            (Some(9), "F9", "Kill"),
             (Some(10), "F10", "Quit"),
         ],
     }

@@ -332,9 +332,19 @@ fn handle_normal_keys(app: &mut App, key: KeyEvent) -> bool {
             }
         }
 
-        // Windows Efficiency Mode (EcoQoS)
-        KeyCode::Char('e') | KeyCode::Char('E') => {
+        // Process environment variables (Linux htop `e`)
+        KeyCode::Char('e') => {
+            app.enter_environment_mode();
+        }
+
+        // Windows Efficiency Mode (EcoQoS) (`E`)
+        KeyCode::Char('E') => {
             app.toggle_selected_efficiency_mode();
+        }
+
+        // Irix / Solaris CPU% mode toggle (`i`)
+        KeyCode::Char('i') => {
+            app.toggle_irix_mode();
         }
 
         // Open executable file location in Explorer
@@ -358,7 +368,7 @@ fn handle_normal_keys(app: &mut App, key: KeyEvent) -> bool {
         }
 
         // Function keys
-        KeyCode::F(1) | KeyCode::Char('?') => {
+        KeyCode::F(1) | KeyCode::Char('?') | KeyCode::Char('h') => {
             app.handle_function_key(1);
         }
         KeyCode::F(2) | KeyCode::Char('S') => {
@@ -367,7 +377,14 @@ fn handle_normal_keys(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::F(3) if key.modifiers.contains(KeyModifiers::SHIFT) => {
             app.find_prev();
         }
-        KeyCode::F(3) | KeyCode::Char('/') => {
+        KeyCode::F(3) => {
+            if !app.search_string.is_empty() {
+                app.find_next();
+            } else {
+                app.handle_function_key(3);
+            }
+        }
+        KeyCode::Char('/') => {
             app.handle_function_key(3);
         }
         KeyCode::F(4) | KeyCode::Char('\\') => {
@@ -488,12 +505,26 @@ fn handle_search_keys(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Right => {
             app.input_right();
         }
+        KeyCode::Home => {
+            if let DialogState::Search { cursor, .. } = &mut app.dialog {
+                *cursor = 0;
+            }
+        }
+        KeyCode::End => {
+            if let DialogState::Search { buffer, cursor, .. } = &mut app.dialog {
+                *cursor = buffer.len();
+            }
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let DialogState::Search { buffer, cursor, .. } = &mut app.dialog {
+                buffer.clear();
+                *cursor = 0;
+            }
+            app.search_string.clear();
+            app.apply_search();
+        }
         KeyCode::Char(c) => {
             app.input_char(c);
-            // Live search
-            if let Some((buf, _)) = app.dialog.input_buffer() {
-                app.search_string = buf.to_string();
-            }
             app.apply_search();
         }
         _ => {}
@@ -532,6 +563,25 @@ fn handle_filter_keys(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Right => {
             app.input_right();
+        }
+        KeyCode::Home => {
+            if let DialogState::Filter { cursor, .. } = &mut app.dialog {
+                *cursor = 0;
+            }
+        }
+        KeyCode::End => {
+            if let DialogState::Filter { buffer, cursor, .. } = &mut app.dialog {
+                *cursor = buffer.len();
+            }
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let DialogState::Filter { buffer, cursor, .. } = &mut app.dialog {
+                buffer.clear();
+                *cursor = 0;
+            }
+            app.filter_string.clear();
+            app.filter_string_lower.clear();
+            app.needs_process_update = true;
         }
         KeyCode::Char(c) => {
             app.input_char(c);
@@ -586,6 +636,15 @@ fn handle_kill_keys(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             app.kill_target_process();
+            app.dialog = DialogState::None;
+        }
+        // Suspend / Resume (Windows equivalent of SIGSTOP / SIGCONT)
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            app.suspend_target_process();
+            app.dialog = DialogState::None;
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            app.resume_target_process();
             app.dialog = DialogState::None;
         }
         _ => {}
@@ -702,10 +761,12 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
                     app.mark_config_dirty();
                 }
                 SetupItem::AutoUpdate => {
+                    app.cli_preserved.auto_update = None;
                     app.config.auto_update = !app.config.auto_update;
                     app.mark_config_dirty();
                 }
                 SetupItem::MouseEnabled => {
+                    app.cli_preserved.mouse_enabled = None;
                     app.config.mouse_enabled = !app.config.mouse_enabled;
                     app.mark_config_dirty();
                 }
@@ -757,6 +818,13 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
                 }
                 SetupItem::HighlightLargeNumbers => {
                     app.config.highlight_large_numbers = !app.config.highlight_large_numbers;
+                    app.mark_config_dirty();
+                }
+                SetupItem::IrixMode => {
+                    app.toggle_irix_mode();
+                }
+                SetupItem::CountCpusFromOne => {
+                    app.config.count_cpus_from_one = !app.config.count_cpus_from_one;
                     app.mark_config_dirty();
                 }
                 SetupItem::TreeView => {

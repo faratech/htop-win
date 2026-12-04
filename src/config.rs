@@ -127,6 +127,13 @@ pub struct Config {
     // Updates
     /// Automatic background update checks and downloads
     pub auto_update: bool,
+
+    // CPU display parity options
+    /// Irix mode (true = 100% per core, up to N*100%, Linux htop default;
+    /// false = Solaris mode, 0-100% total)
+    pub irix_mode: bool,
+    /// Number CPUs starting from 1 instead of 0 (Linux htop option)
+    pub count_cpus_from_one: bool,
 }
 
 impl Default for Config {
@@ -188,6 +195,8 @@ impl Default for Config {
             readonly: false,
             confirm_kill: true, // Show confirmation dialogs by default
             auto_update: true,  // Automatically check for updates in background
+            irix_mode: true,    // Linux htop default: Irix mode (N * 100%)
+            count_cpus_from_one: false,
         }
     }
 }
@@ -295,6 +304,22 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         let content = json::to_string_pretty(&self.to_json());
+        // Atomic write via sibling temp file + rename so an interrupted write
+        // cannot leave a truncated or corrupted config.json behind.
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.json"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        if fs::write(&tmp_path, &content).is_ok() {
+            if fs::rename(&tmp_path, path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
         fs::write(path, content)?;
         Ok(())
     }
@@ -440,6 +465,8 @@ impl Config {
             readonly: get_bool("readonly", defaults.readonly),
             confirm_kill: get_bool("confirm_kill", defaults.confirm_kill),
             auto_update: get_bool("auto_update", defaults.auto_update),
+            irix_mode: get_bool("irix_mode", defaults.irix_mode),
+            count_cpus_from_one: get_bool("count_cpus_from_one", defaults.count_cpus_from_one),
         }
     }
 
@@ -449,7 +476,7 @@ impl Config {
 
         map.insert(
             "refresh_rate_ms".to_string(),
-            Value::Number(self.refresh_rate_ms as i64),
+            Value::Number(self.refresh_rate_ms.min(i64::MAX as u64) as i64),
         );
         map.insert(
             "tree_view_default".to_string(),
@@ -486,7 +513,7 @@ impl Config {
         );
         map.insert(
             "highlight_duration_ms".to_string(),
-            Value::Number(self.highlight_duration_ms as i64),
+            Value::Number(self.highlight_duration_ms.min(i64::MAX as u64) as i64),
         );
         map.insert(
             "highlight_basename".to_string(),
@@ -597,6 +624,11 @@ impl Config {
 
         map.insert("mouse_enabled".to_string(), Value::Bool(self.mouse_enabled));
         map.insert("readonly".to_string(), Value::Bool(self.readonly));
+        map.insert("irix_mode".to_string(), Value::Bool(self.irix_mode));
+        map.insert(
+            "count_cpus_from_one".to_string(),
+            Value::Bool(self.count_cpus_from_one),
+        );
         map.insert("confirm_kill".to_string(), Value::Bool(self.confirm_kill));
         map.insert("auto_update".to_string(), Value::Bool(self.auto_update));
 

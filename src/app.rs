@@ -172,7 +172,10 @@ impl UIRegion {
 
     /// Check if a point is within this region
     pub fn contains(&self, x: u16, y: u16) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+        x >= self.x
+            && x < self.x.saturating_add(self.width)
+            && y >= self.y
+            && y < self.y.saturating_add(self.height)
     }
 }
 
@@ -285,7 +288,7 @@ impl UIBounds {
                     return col.column;
                 }
             } else {
-                let col_end = col.x + col.width;
+                let col_end = col.x.saturating_add(col.width);
                 if x >= col.x && x < col_end {
                     return col.column;
                 }
@@ -391,6 +394,54 @@ impl SortColumn {
         SortColumn::from_name(name)
             .and_then(|col| SortColumn::all().iter().position(|c| *c == col))
             .unwrap_or(usize::MAX)
+    }
+
+    /// Default sort direction when switching to this column (Linux htop parity:
+    /// identifiers/names/states sort ascending, resource metrics sort descending).
+    pub fn default_ascending(&self) -> bool {
+        matches!(
+            self,
+            SortColumn::Pid
+                | SortColumn::PPid
+                | SortColumn::User
+                | SortColumn::Priority
+                | SortColumn::PriorityClass
+                | SortColumn::Status
+                | SortColumn::Arch
+                | SortColumn::StartTime
+                | SortColumn::Command
+        )
+    }
+
+    /// Parse a CLI `-s` / `--sort-key` column name (case-insensitive, supports all 28 columns).
+    pub fn from_cli_name(name: &str) -> Option<SortColumn> {
+        let upper = name.trim().to_ascii_uppercase();
+        if let Some(col) = SortColumn::from_name(&upper) {
+            return Some(col);
+        }
+        match upper.as_str() {
+            "CPU" | "PERCENT_CPU" => Some(SortColumn::Cpu),
+            "MEM" | "MEMORY" | "PERCENT_MEM" => Some(SortColumn::Mem),
+            "TIME" | "TIME+" => Some(SortColumn::Time),
+            "CMD" | "COMMAND" | "COMM" => Some(SortColumn::Command),
+            "THREADS" | "NLWP" => Some(SortColumn::Threads),
+            "STATUS" | "STATE" => Some(SortColumn::Status),
+            "PRIORITY" => Some(SortColumn::Priority),
+            "START" | "STARTTIME" => Some(SortColumn::StartTime),
+            "HANDLES" | "HANDLE" => Some(SortColumn::HandleCount),
+            "ELEVATED" => Some(SortColumn::Elevated),
+            "EFFICIENCY" => Some(SortColumn::Efficiency),
+            "GPU" => Some(SortColumn::Gpu),
+            "GPUMEM" | "GPU_MEM" => Some(SortColumn::GpuMem),
+            "NPU" => Some(SortColumn::Npu),
+            "NPUMEM" | "NPU_MEM" => Some(SortColumn::NpuMem),
+            "IO" | "IORATE" => Some(SortColumn::IoRate),
+            "IO_READ_RATE" => Some(SortColumn::IoReadRate),
+            "IO_WRITE_RATE" => Some(SortColumn::IoWriteRate),
+            "IO_READ" => Some(SortColumn::IoRead),
+            "IO_WRITE" => Some(SortColumn::IoWrite),
+            _ => None,
+        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -553,6 +604,8 @@ impl SetupEntry {
         SetupEntry::Item(SetupItem::ShowKernelThreads),
         SetupEntry::Item(SetupItem::HighlightNewProcesses),
         SetupEntry::Item(SetupItem::HighlightLargeNumbers),
+        SetupEntry::Item(SetupItem::IrixMode),
+        SetupEntry::Item(SetupItem::CountCpusFromOne),
         SetupEntry::Item(SetupItem::ConfigureColumns),
         SetupEntry::Section("Meters & Hardware"),
         SetupEntry::Item(SetupItem::CpuMeterMode),
@@ -586,6 +639,8 @@ pub enum SetupItem {
     ShowKernelThreads,
     HighlightNewProcesses,
     HighlightLargeNumbers,
+    IrixMode,
+    CountCpusFromOne,
     ConfigureColumns,
 
     // Meters & Hardware
@@ -614,6 +669,8 @@ impl SetupItem {
         SetupItem::ShowKernelThreads,
         SetupItem::HighlightNewProcesses,
         SetupItem::HighlightLargeNumbers,
+        SetupItem::IrixMode,
+        SetupItem::CountCpusFromOne,
         SetupItem::ConfigureColumns,
         SetupItem::CpuMeterMode,
         SetupItem::MemoryMeterMode,
@@ -637,6 +694,8 @@ impl SetupItem {
             SetupItem::ShowKernelThreads => "Show kernel threads",
             SetupItem::HighlightNewProcesses => "Highlight new processes",
             SetupItem::HighlightLargeNumbers => "Highlight large numbers",
+            SetupItem::IrixMode => "Irix CPU% mode (N×100%)",
+            SetupItem::CountCpusFromOne => "Count CPUs from 1",
             SetupItem::ConfigureColumns => "Configure columns",
             SetupItem::CpuMeterMode => "CPU meter mode",
             SetupItem::MemoryMeterMode => "Memory meter mode",
@@ -743,9 +802,27 @@ struct TreeScratch {
     child_cnt: Vec<u32>,
     child_off: Vec<u32>,
     child_list: Vec<u32>,
+    fill: Vec<u32>,
+    descendants: Vec<u32>,
     visited: Vec<bool>,
     suppressed: Vec<bool>,
     stack: Vec<PendingNode>,
+}
+
+/// Original persisted config values overridden by transient CLI flags
+/// (`-d`, `-t`, `--no-color`, `-H`, `-s`, `--no-auto-update`, `--benchmark`).
+/// Restored on the saved copy inside `save_config` so transient flags never
+/// permanently overwrite `config.json`.
+#[derive(Debug, Clone, Default)]
+pub struct CliPreservedConfig {
+    pub refresh_rate_ms: Option<u64>,
+    pub tree_view_default: Option<bool>,
+    pub color_scheme: Option<crate::ui::colors::ColorScheme>,
+    pub mouse_enabled: Option<bool>,
+    pub highlight_new_processes: Option<bool>,
+    pub highlight_duration_ms: Option<u64>,
+    pub auto_update: Option<bool>,
+    pub tab0_sort: Option<(SortColumn, bool)>,
 }
 
 /// DFS work item for `build_tree`.
@@ -1040,6 +1117,12 @@ pub struct App {
     /// Readonly policy supplied by the command line. Unlike persisted config,
     /// this cannot be cleared by Reset All Settings during the session.
     runtime_readonly: bool,
+
+    /// Original persisted config fields overridden by CLI flags for this session.
+    pub cli_preserved: CliPreservedConfig,
+
+    /// Horizontal scroll offset (in columns) for wide Command column entries.
+    pub command_scroll: usize,
 }
 
 fn clamp_char_boundary(buffer: &str, cursor: usize) -> usize {
@@ -1129,6 +1212,7 @@ impl App {
             .first()
             .map(|tab| (tab.sort_column, tab.sort_ascending))
             .unwrap_or((SortColumn::Cpu, false));
+        crate::system::set_irix_mode(config.irix_mode);
         Self {
             config,
             theme,
@@ -1200,6 +1284,8 @@ impl App {
             screen_tabs,
             active_tab: 0,
             runtime_readonly: false,
+            cli_preserved: CliPreservedConfig::default(),
+            command_scroll: 0,
         }
     }
 
@@ -1367,7 +1453,36 @@ impl App {
         }
         self.sync_config_from_active_tab();
         self.config.screen_tabs = Some(self.screen_tabs.clone());
-        let result = self.config.save().map_err(|error| error.to_string());
+        let mut to_save = self.config.clone();
+        if let Some(v) = self.cli_preserved.refresh_rate_ms {
+            to_save.refresh_rate_ms = v;
+        }
+        if let Some(v) = self.cli_preserved.tree_view_default {
+            to_save.tree_view_default = v;
+        }
+        if let Some(v) = self.cli_preserved.color_scheme {
+            to_save.color_scheme = v;
+        }
+        if let Some(v) = self.cli_preserved.mouse_enabled {
+            to_save.mouse_enabled = v;
+        }
+        if let Some(v) = self.cli_preserved.highlight_new_processes {
+            to_save.highlight_new_processes = v;
+        }
+        if let Some(v) = self.cli_preserved.highlight_duration_ms {
+            to_save.highlight_duration_ms = v;
+        }
+        if let Some(v) = self.cli_preserved.auto_update {
+            to_save.auto_update = v;
+        }
+        if let Some((orig_col, orig_asc)) = self.cli_preserved.tab0_sort
+            && let Some(tabs) = to_save.screen_tabs.as_mut()
+            && let Some(tab0) = tabs.first_mut()
+        {
+            tab0.sort_column = orig_col;
+            tab0.sort_ascending = orig_asc;
+        }
+        let result = to_save.save().map_err(|error| error.to_string());
         self.record_config_save_result(result)
     }
 
@@ -1428,11 +1543,13 @@ impl App {
             self.collapsed_pids.clear();
         }
         self.refresh_adapter_collection_flags();
+        crate::system::set_irix_mode(self.config.irix_mode);
         self.needs_process_update = true;
     }
 
     /// Reset persisted preferences while preserving immutable runtime policy.
     pub fn reset_settings(&mut self) {
+        self.cli_preserved = CliPreservedConfig::default();
         self.config.reset_to_defaults();
         self.reset_screen_tabs();
         self.apply_config_to_live_state();
@@ -1497,7 +1614,8 @@ impl App {
                 self.mark_config_dirty();
             }
             FocusRegion::ProcessList => {
-                // Nothing to do for left in process list
+                // Horizontal scroll left in Command column
+                self.command_scroll = self.command_scroll.saturating_sub(8);
             }
             FocusRegion::Footer => {
                 // Move to previous function key
@@ -1519,7 +1637,8 @@ impl App {
                 self.mark_config_dirty();
             }
             FocusRegion::ProcessList => {
-                // Nothing to do for right in process list
+                // Horizontal scroll right in Command column
+                self.command_scroll = self.command_scroll.saturating_add(8).min(512);
             }
             FocusRegion::Footer => {
                 // Move to next function key
@@ -1581,7 +1700,19 @@ impl App {
                 false
             }
             FocusRegion::ProcessList => {
-                // Enter on process opens process info
+                // In tree view, Enter on a parent node toggles expand/collapse
+                // (Linux htop parity); on a leaf or in flat view, opens Process Info.
+                if self.tree_view
+                    && let Some(row) = self.display.get(self.selected_index)
+                    && row.has_children
+                {
+                    if row.is_collapsed {
+                        self.expand_tree();
+                    } else {
+                        self.collapse_tree();
+                    }
+                    return false;
+                }
                 self.enter_process_info_mode();
                 false
             }
@@ -1647,14 +1778,20 @@ impl App {
     }
 
     fn capture_tagged_termination(&self) -> TerminationRequest {
+        let mut live: HashMap<ProcessIdentity, &ProcessInfo> =
+            HashMap::with_capacity(self.tagged_pids.len());
+        for process in &self.processes {
+            let id = process.identity();
+            if self.tagged_pids.contains(&id) {
+                live.insert(id, process);
+            }
+        }
         let mut targets: Vec<_> = self
             .tagged_pids
             .iter()
             .map(|identity| {
-                self.processes
-                    .iter()
-                    .find(|process| process.identity() == *identity)
-                    .map(TerminationTarget::from)
+                live.get(identity)
+                    .map(|process| TerminationTarget::from(*process))
                     .unwrap_or_else(|| TerminationTarget {
                         identity: *identity,
                         name: "(unavailable)".to_string(),
@@ -1887,6 +2024,10 @@ impl App {
         let requirements = self.process_adapter_collect_requirements();
         crate::system::set_gpu_process_stats_enabled(requirements & collect_gates::GPU != 0);
         crate::system::set_npu_process_stats_enabled(requirements & collect_gates::NPU != 0);
+        crate::system::set_gpu_full_sweep(matches!(
+            self.sort_column,
+            SortColumn::Gpu | SortColumn::GpuMem | SortColumn::Npu | SortColumn::NpuMem
+        ));
 
         // Keep the pinned-GPU selection in sync with config (Setup can change it).
         crate::system::set_gpu_selection(self.config.gpu_meter_adapter.as_deref());
@@ -2054,9 +2195,9 @@ impl App {
                     {
                         return false;
                     }
-                    // User filter
+                    // User filter (case-insensitive for Windows usernames like "SYSTEM")
                     if let Some(ref user) = self.user_filter
-                        && &*p.user != user.as_str()
+                        && !p.user.eq_ignore_ascii_case(user.as_str())
                     {
                         return false;
                     }
@@ -2151,6 +2292,14 @@ impl App {
         // the way (see `run_deferred_enrichment`).
         let requirements = self.visible_enrichment();
         let rows = self.enriched_process_indices();
+        // Push visible viewport PIDs to D3DKMT so GPU/NPU per-process stats only
+        // query visible rows when not sorting by a GPU/NPU column.
+        let viewport_pids: Vec<(u32, u64)> = rows
+            .iter()
+            .filter_map(|&idx| self.processes.get(idx))
+            .map(|p| (p.pid, p.create_time_100ns))
+            .collect();
+        crate::system::set_gpu_viewport_pids(viewport_pids);
         self.enrichment_pending = !rows.is_empty()
             && crate::system::apply_cached_metadata(&mut self.processes, &rows, requirements);
     }
@@ -2222,7 +2371,7 @@ impl App {
             SortColumn::Arch => |p| u64::from(p.arch.sort_rank()),
             SortColumn::Efficiency => |p| u64::from(p.efficiency_mode),
             SortColumn::HandleCount => |p| u64::from(p.handle_count),
-            SortColumn::IoRate => |p| p.io_read_rate.wrapping_add(p.io_write_rate),
+            SortColumn::IoRate => |p| p.io_read_rate.saturating_add(p.io_write_rate),
             SortColumn::IoReadRate => |p| p.io_read_rate,
             SortColumn::IoWriteRate => |p| p.io_write_rate,
             SortColumn::IoRead => |p| p.io_read_bytes,
@@ -2287,6 +2436,8 @@ impl App {
             child_cnt,
             child_off,
             child_list,
+            fill,
+            descendants,
             visited,
             suppressed,
             stack,
@@ -2336,7 +2487,8 @@ impl App {
         }
         child_list.clear();
         child_list.resize(child_off[process_count] as usize, 0);
-        let mut fill = child_off[..process_count].to_vec();
+        fill.clear();
+        fill.extend_from_slice(&child_off[..process_count]);
         for (idx, &parent) in parent_idx.iter().enumerate() {
             if parent != NONE {
                 let slot = &mut fill[parent as usize];
@@ -2344,13 +2496,15 @@ impl App {
                 *slot += 1;
             }
         }
-        drop(fill);
 
         visited.clear();
         visited.resize(process_count, false);
         suppressed.clear();
         suppressed.resize(process_count, false);
         rows.reserve(process_count);
+
+        // Shared empty prefix reused for every root / depth-0 node.
+        let empty_prefix: Arc<str> = Arc::from("");
 
         // Traverse rooted components first, then cycle-only components in the
         // original sort order (the old `roots ++ order` iteration). Iteration
@@ -2370,7 +2524,7 @@ impl App {
                     idx: start,
                     depth: 0,
                     is_last: true,
-                    parent_prefix: Arc::from(""),
+                    parent_prefix: Arc::clone(&empty_prefix),
                 });
                 while let Some(pending) = stack.pop() {
                     let pending_idx = pending.idx as usize;
@@ -2414,7 +2568,8 @@ impl App {
                         // Descendants of a collapsed node are intentionally
                         // hidden, not orphans. Mark the entire branch so the
                         // fallback traversal cannot append it at the top level.
-                        let mut descendants: Vec<u32> = child_slice.to_vec();
+                        descendants.clear();
+                        descendants.extend_from_slice(child_slice);
                         while let Some(descendant) = descendants.pop() {
                             let d = descendant as usize;
                             if visited[d] || suppressed[d] {
@@ -2430,7 +2585,7 @@ impl App {
                     // One shared allocation per visited node; every child bumps
                     // the refcount instead of cloning the ancestor chain.
                     let child_parent_prefix: Arc<str> = if pending.depth == 0 {
-                        Arc::from("")
+                        Arc::clone(&empty_prefix)
                     } else {
                         let continuation = if pending.is_last { "   " } else { "│  " };
                         let mut prefix =
@@ -2453,13 +2608,17 @@ impl App {
         }
     }
 
-    /// Collapse tree branch at selected process
+    /// Collapse tree branch at selected process (only if it has children)
     pub fn collapse_tree(&mut self) {
-        let identity = self.selected_process().map(ProcessInfo::identity);
-        if let Some(identity) = identity {
-            self.collapsed_pids.insert(identity);
-            self.needs_process_update = true;
+        let Some(row) = self.display.get(self.selected_index) else {
+            return;
+        };
+        if !row.has_children {
+            return;
         }
+        let identity = self.processes[row.index].identity();
+        self.collapsed_pids.insert(identity);
+        self.needs_process_update = true;
     }
 
     /// Expand tree branch at selected process
@@ -2471,11 +2630,14 @@ impl App {
         }
     }
 
-    /// Collapse all tree branches
+    /// Collapse all tree branches (only parents that actually have children)
     pub fn collapse_all(&mut self) {
-        // Collapse all processes that have children
+        let parents = validated_parents(&self.processes);
+        let parent_pids: HashSet<u32> = parents.values().copied().collect();
         for proc in &self.processes {
-            self.collapsed_pids.insert(proc.identity());
+            if parent_pids.contains(&proc.pid) {
+                self.collapsed_pids.insert(proc.identity());
+            }
         }
         self.needs_process_update = true;
     }
@@ -2488,6 +2650,8 @@ impl App {
 
     /// Move selection up
     pub fn select_up(&mut self) {
+        self.follow_pid = None;
+        self.pid_search_buffer.clear();
         if self.selected_index > 0 {
             self.selected_index -= 1;
             self.ensure_visible();
@@ -2496,6 +2660,8 @@ impl App {
 
     /// Move selection down
     pub fn select_down(&mut self) {
+        self.follow_pid = None;
+        self.pid_search_buffer.clear();
         if self.selected_index < self.display.len().saturating_sub(1) {
             self.selected_index += 1;
             self.ensure_visible();
@@ -2504,6 +2670,8 @@ impl App {
 
     /// Page up
     pub fn page_up(&mut self) {
+        self.follow_pid = None;
+        self.pid_search_buffer.clear();
         let page_size = self.visible_height.saturating_sub(1);
         self.selected_index = self.selected_index.saturating_sub(page_size);
         self.ensure_visible();
@@ -2511,6 +2679,8 @@ impl App {
 
     /// Page down
     pub fn page_down(&mut self) {
+        self.follow_pid = None;
+        self.pid_search_buffer.clear();
         let page_size = self.visible_height.saturating_sub(1);
         self.selected_index =
             (self.selected_index + page_size).min(self.display.len().saturating_sub(1));
@@ -2519,12 +2689,16 @@ impl App {
 
     /// Go to first process
     pub fn select_first(&mut self) {
+        self.follow_pid = None;
+        self.pid_search_buffer.clear();
         self.selected_index = 0;
         self.scroll_offset = 0;
     }
 
     /// Go to last process
     pub fn select_last(&mut self) {
+        self.follow_pid = None;
+        self.pid_search_buffer.clear();
         self.selected_index = self.display.len().saturating_sub(1);
         self.ensure_visible();
     }
@@ -2668,13 +2842,26 @@ impl App {
         self.needs_process_update = true;
     }
 
+    /// Toggle Irix vs Solaris CPU% mode (`i`)
+    pub fn toggle_irix_mode(&mut self) {
+        self.config.irix_mode = !self.config.irix_mode;
+        crate::system::set_irix_mode(self.config.irix_mode);
+        self.mark_config_dirty();
+        let label = if self.config.irix_mode {
+            "Irix mode (100% per core)"
+        } else {
+            "Solaris mode (100% total)"
+        };
+        self.status_message = Some((format!("CPU%: {label}"), Instant::now()));
+    }
+
     /// Set sort column
     pub fn set_sort_column(&mut self, column: SortColumn) {
         if self.sort_column == column {
             self.sort_ascending = !self.sort_ascending;
         } else {
             self.sort_column = column;
-            self.sort_ascending = false;
+            self.sort_ascending = column.default_ascending();
         }
         self.needs_process_update = true;
     }
@@ -2800,6 +2987,86 @@ impl App {
         }
     }
 
+    /// Suspend the process(es) captured in the Kill dialog (`SIGSTOP` equivalent).
+    pub fn suspend_target_process(&mut self) {
+        if self.readonly_blocked("suspend processes") {
+            return;
+        }
+        let DialogState::Kill { request } = &self.dialog else {
+            return;
+        };
+        let request = request.clone();
+        let mut ok_count = 0usize;
+        let mut last_ok_name = String::new();
+        for target in request.targets() {
+            match crate::system::suspend_process(target.identity) {
+                Ok(()) => {
+                    ok_count += 1;
+                    last_ok_name = target.name.clone();
+                }
+                Err(error) => {
+                    self.last_error = Some((
+                        format!(
+                            "Failed to suspend {} ({}): {}",
+                            target.name, target.identity.pid, error
+                        ),
+                        Instant::now(),
+                    ));
+                }
+            }
+        }
+        if ok_count > 0 {
+            self.status_message = Some((
+                if ok_count == 1 {
+                    format!("Suspended {}", last_ok_name)
+                } else {
+                    format!("Suspended {} processes", ok_count)
+                },
+                Instant::now(),
+            ));
+        }
+    }
+
+    /// Resume the process(es) captured in the Kill dialog (`SIGCONT` equivalent).
+    pub fn resume_target_process(&mut self) {
+        if self.readonly_blocked("resume processes") {
+            return;
+        }
+        let DialogState::Kill { request } = &self.dialog else {
+            return;
+        };
+        let request = request.clone();
+        let mut ok_count = 0usize;
+        let mut last_ok_name = String::new();
+        for target in request.targets() {
+            match crate::system::resume_process(target.identity) {
+                Ok(()) => {
+                    ok_count += 1;
+                    last_ok_name = target.name.clone();
+                }
+                Err(error) => {
+                    self.last_error = Some((
+                        format!(
+                            "Failed to resume {} ({}): {}",
+                            target.name, target.identity.pid, error
+                        ),
+                        Instant::now(),
+                    ));
+                }
+            }
+        }
+        if ok_count > 0 {
+            self.status_message = Some((
+                if ok_count == 1 {
+                    format!("Resumed {}", last_ok_name)
+                } else {
+                    format!("Resumed {} processes", ok_count)
+                },
+                Instant::now(),
+            ));
+        }
+    }
+
     fn terminate_identity(&mut self, identity: ProcessIdentity) -> Result<(), String> {
         #[cfg(test)]
         if let Some(log) = &mut self.termination_log {
@@ -2844,18 +3111,54 @@ impl App {
         self.execute_termination(self.capture_tagged_termination());
     }
 
-    /// Set priority class for selected process
+    /// Set priority class for selected (or all tagged) processes
     pub fn set_priority_selected(&mut self, priority_class: WindowsPriorityClass) {
         if self.readonly_blocked("change process priority") {
             return;
         }
-        let identity = match &self.dialog {
-            DialogState::Priority { identity, .. } => *identity,
+        let (identity, name) = match &self.dialog {
+            DialogState::Priority { identity, name, .. } => (*identity, name.clone()),
             _ => return,
         };
-        if let Err(e) = crate::system::set_priority_class(identity, priority_class) {
+        // Apply to tagged processes only when the dialog's target itself is tagged;
+        // otherwise apply strictly to the process shown in the dialog.
+        let targets: Vec<ProcessIdentity> =
+            if !self.tagged_pids.is_empty() && self.tagged_pids.contains(&identity) {
+                self.tagged_pids.iter().copied().collect()
+            } else {
+                vec![identity]
+            };
+        let mut ok_count = 0usize;
+        let mut last_err = None;
+        for target in &targets {
+            match crate::system::set_priority_class(*target, priority_class) {
+                Ok(()) => {
+                    ok_count += 1;
+                    if let Some(proc) = self.processes.iter_mut().find(|p| p.identity() == *target)
+                    {
+                        proc.priority = priority_class.base_priority();
+                    }
+                }
+                Err(e) => last_err = Some((*target, e)),
+            }
+        }
+        if let Some((failed_id, e)) = last_err {
             self.last_error = Some((
-                format!("Failed to set priority for {}: {}", identity.pid, e),
+                format!("Failed to set priority for {}: {}", failed_id.pid, e),
+                Instant::now(),
+            ));
+        } else if targets.len() == 1 {
+            self.status_message = Some((
+                format!("Priority set to {} for {}", priority_class.name(), name),
+                Instant::now(),
+            ));
+        } else {
+            self.status_message = Some((
+                format!(
+                    "Priority set to {} for {} processes",
+                    priority_class.name(),
+                    ok_count
+                ),
                 Instant::now(),
             ));
         }
@@ -2908,21 +3211,24 @@ impl App {
             return;
         }
 
-        let targets: Vec<(ProcessIdentity, String, bool)> = if self.tagged_pids.is_empty() {
-            if let Some(proc) = self.selected_process() {
-                vec![(proc.identity(), proc.name.to_string(), proc.efficiency_mode)]
+        let targets: Vec<(usize, ProcessIdentity, String, bool)> = if self.tagged_pids.is_empty() {
+            if let Some(row) = self.display.get(self.selected_index) {
+                let proc = &self.processes[row.index];
+                vec![(
+                    row.index,
+                    proc.identity(),
+                    proc.name.to_string(),
+                    proc.efficiency_mode,
+                )]
             } else {
                 return;
             }
         } else {
-            self.tagged_pids
+            self.processes
                 .iter()
-                .filter_map(|id| {
-                    self.processes
-                        .iter()
-                        .find(|p| p.identity() == *id)
-                        .map(|p| (p.identity(), p.name.to_string(), p.efficiency_mode))
-                })
+                .enumerate()
+                .filter(|(_, p)| self.tagged_pids.contains(&p.identity()))
+                .map(|(idx, p)| (idx, p.identity(), p.name.to_string(), p.efficiency_mode))
                 .collect()
         };
 
@@ -2931,23 +3237,21 @@ impl App {
         }
 
         let target_state = if targets.len() == 1 {
-            !targets[0].2
+            !targets[0].3
         } else {
-            targets.iter().any(|(_, _, eff)| !*eff)
+            targets.iter().any(|(_, _, _, eff)| !*eff)
         };
 
         let mut success = 0;
         let mut failed = 0;
         let mut last_err = None;
 
-        for (identity, name, _) in &targets {
+        for (idx, identity, name, _) in &targets {
             match crate::system::set_efficiency_mode(*identity, target_state) {
                 Ok(_) => {
                     success += 1;
-                    if let Some(proc) = self
-                        .processes
-                        .iter_mut()
-                        .find(|p| p.identity() == *identity)
+                    if let Some(proc) = self.processes.get_mut(*idx)
+                        && proc.identity() == *identity
                     {
                         proc.efficiency_mode = target_state;
                     }
@@ -2963,7 +3267,7 @@ impl App {
         if failed == 0 {
             if targets.len() == 1 {
                 self.status_message = Some((
-                    format!("Efficiency mode {} for {}", state_str, targets[0].1),
+                    format!("Efficiency mode {} for {}", state_str, targets[0].2),
                     Instant::now(),
                 ));
             } else {
@@ -3302,35 +3606,39 @@ impl App {
     }
 
     fn branch_identities(&self, root: ProcessIdentity) -> Vec<ProcessIdentity> {
-        if !self
-            .processes
-            .iter()
-            .any(|process| process.identity() == root)
-        {
+        let mut by_pid: HashMap<u32, ProcessIdentity> =
+            HashMap::with_capacity(self.processes.len());
+        let mut root_found = false;
+        for process in &self.processes {
+            let id = process.identity();
+            if id == root {
+                root_found = true;
+            }
+            by_pid.insert(process.pid, id);
+        }
+        if !root_found {
             return Vec::new();
+        }
+
+        let parents = validated_parents(&self.processes);
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&child_pid, &parent_pid) in &parents {
+            children.entry(parent_pid).or_default().push(child_pid);
         }
 
         let mut result = Vec::new();
         let mut visited = HashSet::new();
-        let parents = validated_parents(&self.processes);
         let mut pending = vec![root.pid];
         while let Some(parent_pid) = pending.pop() {
             if !visited.insert(parent_pid) {
                 continue;
             }
-            if let Some(process) = self
-                .processes
-                .iter()
-                .find(|process| process.pid == parent_pid)
-            {
-                result.push(process.identity());
+            if let Some(&id) = by_pid.get(&parent_pid) {
+                result.push(id);
             }
-            pending.extend(
-                self.processes
-                    .iter()
-                    .filter(|process| parents.get(&process.pid) == Some(&parent_pid))
-                    .map(|process| process.pid),
-            );
+            if let Some(kids) = children.get(&parent_pid) {
+                pending.extend_from_slice(kids);
+            }
         }
         result
     }
@@ -3501,10 +3809,34 @@ impl App {
             self.last_error = Some(("Cannot set empty affinity mask".to_string(), Instant::now()));
             return;
         }
-        // Use the captured pid, not selected_process(): a background refresh can
-        // re-sort the list and shift selected_index while the dialog is open.
-        if let Err(e) = crate::system::set_process_affinity(identity, mask) {
+        // Apply to tagged processes only when the dialog's target itself is tagged;
+        // otherwise apply strictly to the process shown in the dialog.
+        let targets: Vec<ProcessIdentity> =
+            if !self.tagged_pids.is_empty() && self.tagged_pids.contains(&identity) {
+                self.tagged_pids.iter().copied().collect()
+            } else {
+                vec![identity]
+            };
+        let mut ok_count = 0usize;
+        let mut last_err = None;
+        for target in &targets {
+            match crate::system::set_process_affinity(*target, mask) {
+                Ok(()) => ok_count += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
             self.last_error = Some((format!("Failed to set affinity: {}", e), Instant::now()));
+        } else if targets.len() == 1 {
+            self.status_message = Some((
+                format!("CPU affinity updated for PID {}", identity.pid),
+                Instant::now(),
+            ));
+        } else {
+            self.status_message = Some((
+                format!("CPU affinity updated for {} processes", ok_count),
+                Instant::now(),
+            ));
         }
     }
 
@@ -3530,16 +3862,30 @@ impl App {
         self.pid_search_time = Some(now);
 
         // Prefer an exact PID; otherwise choose the numerically smallest PID
-        // whose decimal representation has the typed prefix. Display sort
-        // order never influences which process wins.
+        // whose decimal representation has the typed prefix (stack-formatted,
+        // zero heap allocations per process).
         if let Ok(search_pid) = self.pid_search_buffer.parse::<u32>() {
+            let prefix = self.pid_search_buffer.as_bytes();
             let match_identity = self
                 .displayed_processes()
                 .find(|process| process.pid == search_pid)
                 .or_else(|| {
                     self.displayed_processes()
                         .filter(|process| {
-                            process.pid.to_string().starts_with(&self.pid_search_buffer)
+                            let mut buf = [0u8; 10];
+                            let mut n = process.pid;
+                            let mut i = buf.len();
+                            if n == 0 {
+                                i -= 1;
+                                buf[i] = b'0';
+                            } else {
+                                while n > 0 {
+                                    i -= 1;
+                                    buf[i] = b'0' + (n % 10) as u8;
+                                    n /= 10;
+                                }
+                            }
+                            buf[i..].starts_with(prefix)
                         })
                         .min_by_key(|process| process.pid)
                 })

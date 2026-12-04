@@ -87,13 +87,18 @@ impl MemoryInfo {
 
                 // Get system cache size from GetPerformanceInfo
                 let system_cache = if GetPerformanceInfo(&mut perf_info, perf_info.cb).is_ok() {
-                    perf_info.SystemCache as u64 * page_size
+                    (perf_info.SystemCache as u64).saturating_mul(page_size)
                 } else {
                     0
                 };
 
                 // Try to get detailed memory breakdown for cache visualization
-                // SYSTEM_MEMORY_LIST_INFORMATION = 80
+                // SYSTEM_MEMORY_LIST_INFORMATION = 80 (requires SeProfileSingleProcessPrivilege).
+                // Cache STATUS_ACCESS_DENIED so non-elevated runs don't pay a failing
+                // kernel transition on every refresh tick.
+                static MEM_LIST_DENIED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+
                 #[repr(C)]
                 #[derive(Default)]
                 struct SystemMemoryListInfo {
@@ -108,23 +113,31 @@ impl MemoryInfo {
                 }
 
                 let mut mem_list = SystemMemoryListInfo::default();
-                let status_code = NtQuerySystemInformation(
-                    SYSTEM_INFORMATION_CLASS(80), // SystemMemoryListInformation
-                    &mut mem_list as *mut _ as *mut _,
-                    std::mem::size_of::<SystemMemoryListInfo>() as u32,
-                    std::ptr::null_mut(),
-                );
+                let mem_list_ok = if MEM_LIST_DENIED.load(std::sync::atomic::Ordering::Relaxed) {
+                    false
+                } else {
+                    let status_code = NtQuerySystemInformation(
+                        SYSTEM_INFORMATION_CLASS(80), // SystemMemoryListInformation
+                        &mut mem_list as *mut _ as *mut _,
+                        std::mem::size_of::<SystemMemoryListInfo>() as u32,
+                        std::ptr::null_mut(),
+                    );
+                    if status_code.0 as u32 == 0xC000_0022 {
+                        MEM_LIST_DENIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    status_code.is_ok()
+                };
 
                 // Calculate cache breakdown for visualization
                 // "In Use" is always from GlobalMemoryStatusEx to match Task Manager
-                let (used, cached, buffers, shared) = if status_code.is_ok() {
+                let (used, cached, buffers, shared) = if mem_list_ok {
                     // Calculate standby (cache) from priority lists
                     let standby_pages: u64 = mem_list
                         .page_count_by_priority
                         .iter()
                         .map(|&pages| pages as u64)
                         .sum();
-                    let standby = standby_pages * page_size;
+                    let standby = standby_pages.saturating_mul(page_size);
 
                     // Keep cache disjoint from Task Manager "In Use" memory. Modified
                     // pages are already part of `in_use`, so including them in cache
@@ -137,14 +150,11 @@ impl MemoryInfo {
 
                     (used, cache, buffers, 0)
                 } else {
-                    // Fallback without the detailed breakdown: report the system
-                    // file cache from GetPerformanceInfo as the cache segment.
-                    // (The old estimate here claimed 90% of all available RAM
-                    // was "cached", wildly overstating that meter segment.)
-                    let buffers = system_cache.min(in_use / 10);
-                    let used = in_use.saturating_sub(buffers);
-
-                    (used, system_cache, buffers, 0)
+                    // Fallback without SystemMemoryListInformation: keep segments
+                    // disjoint instead of double-counting `system_cache` in both
+                    // `buffers` and `cached`.
+                    let cached = system_cache.min(available);
+                    (in_use, cached, 0, 0)
                 };
 
                 // Get actual page file usage using NtQuerySystemInformation
@@ -172,51 +182,56 @@ impl MemoryInfo {
                     &mut return_length,
                 );
 
-                let (swap_total, swap_used) =
-                    if pf_status.is_ok() && return_length as usize >= pf_struct_size {
-                        // Parse the page file info - may have multiple page files
-                        let mut total_size: u64 = 0;
-                        let mut total_in_use: u64 = 0;
-                        let mut offset = 0usize;
-                        let buf_len = (return_length as usize).min(pagefile_info.len());
+                let (swap_total, swap_used) = if pf_status.is_ok()
+                    && return_length as usize >= pf_struct_size
+                {
+                    // Parse the page file info - may have multiple page files
+                    let mut total_size: u64 = 0;
+                    let mut total_in_use: u64 = 0;
+                    let mut offset = 0usize;
+                    let buf_len = (return_length as usize).min(pagefile_info.len());
 
-                        loop {
-                            if offset + pf_struct_size > buf_len {
-                                break;
-                            }
-                            // Read fields with read_unaligned: `pagefile_info` is a byte
-                            // array (align 1) but the record contains an 8-aligned pointer,
-                            // so forming a `&SystemPageFileInfo` reference would be UB. The
-                            // first three ULONGs sit at byte offsets 0/4/8.
-                            let base = pagefile_info.as_ptr().add(offset);
-                            let next_entry_offset = (base.add(0) as *const u32).read_unaligned();
-                            let entry_total_size = (base.add(4) as *const u32).read_unaligned();
-                            let entry_total_in_use = (base.add(8) as *const u32).read_unaligned();
-                            total_size += entry_total_size as u64 * page_size;
-                            total_in_use += entry_total_in_use as u64 * page_size;
-
-                            if next_entry_offset == 0 {
-                                break;
-                            }
-                            let next = offset + next_entry_offset as usize;
-                            if next <= offset || next + pf_struct_size > buf_len {
-                                break; // Prevent infinite loop or out-of-bounds
-                            }
-                            offset = next;
+                    loop {
+                        if offset + pf_struct_size > buf_len {
+                            break;
                         }
-                        (total_size, total_in_use)
-                    } else {
-                        // Fallback: estimate from GetPerformanceInfo
-                        // Page file size ≈ commit limit - physical memory
-                        let pf_total = (perf_info.CommitLimit as u64)
-                            .saturating_sub(perf_info.PhysicalTotal as u64)
-                            .saturating_mul(page_size);
-                        // Usage estimate: committed that exceeds physical
-                        let pf_used = (perf_info.CommitTotal as u64)
-                            .saturating_mul(page_size)
-                            .saturating_sub(total);
-                        (pf_total, pf_used.min(pf_total))
-                    };
+                        // Read fields with read_unaligned: `pagefile_info` is a byte
+                        // array (align 1) but the record contains an 8-aligned pointer,
+                        // so forming a `&SystemPageFileInfo` reference would be UB. The
+                        // first three ULONGs sit at byte offsets 0/4/8.
+                        let base = pagefile_info.as_ptr().add(offset);
+                        let next_entry_offset = (base.add(0) as *const u32).read_unaligned();
+                        let entry_total_size = (base.add(4) as *const u32).read_unaligned();
+                        let entry_total_in_use = (base.add(8) as *const u32).read_unaligned();
+                        total_size = total_size
+                            .saturating_add((entry_total_size as u64).saturating_mul(page_size));
+                        total_in_use = total_in_use
+                            .saturating_add((entry_total_in_use as u64).saturating_mul(page_size));
+
+                        if next_entry_offset == 0 {
+                            break;
+                        }
+                        let Some(next) = offset.checked_add(next_entry_offset as usize) else {
+                            break;
+                        };
+                        if next <= offset || next + pf_struct_size > buf_len {
+                            break; // Prevent infinite loop or out-of-bounds
+                        }
+                        offset = next;
+                    }
+                    (total_size, total_in_use)
+                } else {
+                    // Fallback: estimate from GetPerformanceInfo
+                    // Page file size ≈ commit limit - physical memory
+                    let pf_total = (perf_info.CommitLimit as u64)
+                        .saturating_sub(perf_info.PhysicalTotal as u64)
+                        .saturating_mul(page_size);
+                    // Usage estimate: committed that exceeds physical
+                    let pf_used = (perf_info.CommitTotal as u64)
+                        .saturating_mul(page_size)
+                        .saturating_sub(total);
+                    (pf_total, pf_used.min(pf_total))
+                };
 
                 // used_percent reflects actual application memory usage
                 let total_used = used + buffers + shared;
@@ -251,26 +266,30 @@ impl MemoryInfo {
     }
 
     /// Get total memory (for ProcessInfo calculations).
-    /// Cached with OnceLock since total physical memory never changes at runtime.
+    /// Cached once a non-zero value is read so a transient failure does not
+    /// permanently pin total memory to 0.
     #[cfg(windows)]
     pub fn total_memory() -> u64 {
-        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
         use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-        static TOTAL_MEM: OnceLock<u64> = OnceLock::new();
-        *TOTAL_MEM.get_or_init(|| {
-            let mut status = MEMORYSTATUSEX {
-                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-                ..Default::default()
-            };
-            unsafe {
-                if GlobalMemoryStatusEx(&mut status).is_ok() {
-                    status.ullTotalPhys
-                } else {
-                    0
-                }
+        static TOTAL_MEM: AtomicU64 = AtomicU64::new(0);
+        let cached = TOTAL_MEM.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GlobalMemoryStatusEx(&mut status).is_ok() && status.ullTotalPhys > 0 {
+                TOTAL_MEM.store(status.ullTotalPhys, Ordering::Relaxed);
+                status.ullTotalPhys
+            } else {
+                0
             }
-        })
+        }
     }
 
     #[cfg(not(windows))]

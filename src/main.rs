@@ -81,18 +81,18 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             Short('t') | Long("tree") => {
                 args.tree = true;
             }
-            Short('s') | Long("sort") => {
+            Short('s') | Long("sort") | Long("sort-key") => {
                 args.sort = Some(parser.value()?.parse()?);
             }
-            Long("no-mouse") => {
+            Short('M') | Long("no-mouse") => {
                 args.no_mouse = true;
             }
-            Long("no-color") => {
+            Short('C') | Long("no-color") => {
                 args.no_color = true;
             }
             Short('p') | Long("pid") => {
                 let val: String = parser.value()?.parse()?;
-                let mut pids = Vec::new();
+                let pids = args.pids.get_or_insert_with(Vec::new);
                 for part in val.split(',') {
                     let pid = part
                         .trim()
@@ -100,7 +100,6 @@ fn parse_args() -> Result<Args, lexopt::Error> {
                         .map_err(|_| lexopt::Error::from(format!("Invalid PID: {part}")))?;
                     pids.push(pid);
                 }
-                args.pids = Some(pids);
             }
             Short('F') | Long("filter") => {
                 args.filter = Some(parser.value()?.parse()?);
@@ -167,10 +166,9 @@ fn print_help() {
     println!("  -d, --delay <MS>             Refresh rate in milliseconds (default: 1500)");
     println!("  -u, --user <USER>            Show only processes owned by USER");
     println!("  -t, --tree                   Start in tree view mode");
-    println!("  -s, --sort <COLUMN>          Sort by: pid, ppid, cpu/cpu%, mem/mem%/memory,");
-    println!("                               time, command/cmd, user, threads/thr");
-    println!("      --no-mouse               Disable mouse support");
-    println!("      --no-color               Use monochrome mode");
+    println!("  -s, --sort <COLUMN>          Sort by any column (alias: --sort-key; use -s help)");
+    println!("  -M, --no-mouse               Disable mouse support");
+    println!("  -C, --no-color               Use monochrome mode");
     println!("  -p, --pid <PID,...>          Show only specific PIDs (comma-separated)");
     println!("  -F, --filter <FILTER>        Initial filter string");
     println!("  -n, --max-iterations <N>     Exit after N updates (alias: --iterations)");
@@ -534,6 +532,9 @@ fn apply_config_overrides(config: &mut Config, args: &Args) {
     if args.no_color {
         config.color_scheme = ui::colors::ColorScheme::Monochrome;
     }
+    if args.no_mouse {
+        config.mouse_enabled = false;
+    }
     if let Some(delay) = args.highlight_changes {
         config.highlight_new_processes = true;
         config.highlight_duration_ms = delay.saturating_mul(1000);
@@ -738,24 +739,47 @@ fn run_tui_inner(
     app.set_runtime_readonly(args.readonly);
     app.update_checked = update_just_applied;
 
+    // Record original persisted values for any CLI overrides so saving config
+    // during the session never permanently overwrites config.json with transient flags.
+    let disk_config = Config::load();
+    if args.delay.is_some() || args.benchmark.is_some() {
+        app.cli_preserved.refresh_rate_ms = Some(disk_config.refresh_rate_ms);
+    }
+    if args.tree {
+        app.cli_preserved.tree_view_default = Some(disk_config.tree_view_default);
+    }
+    if args.no_color {
+        app.cli_preserved.color_scheme = Some(disk_config.color_scheme);
+    }
+    if args.no_mouse {
+        app.cli_preserved.mouse_enabled = Some(disk_config.mouse_enabled);
+    }
+    if args.highlight_changes.is_some() {
+        app.cli_preserved.highlight_new_processes = Some(disk_config.highlight_new_processes);
+        app.cli_preserved.highlight_duration_ms = Some(disk_config.highlight_duration_ms);
+    }
+    if args.no_auto_update {
+        app.cli_preserved.auto_update = Some(disk_config.auto_update);
+    }
+    if args.sort.is_some() {
+        app.cli_preserved.tab0_sort = Some((app.sort_column, app.sort_ascending));
+    }
+
     // Apply user filter from CLI
     if let Some(ref user) = args.user {
         app.user_filter = Some(user.clone());
     }
 
-    // Apply sort column from CLI
+    // Apply sort column from CLI (supports all 28 columns + `-s help`)
     if let Some(ref sort) = args.sort {
-        app.sort_column = match sort.to_lowercase().as_str() {
-            "pid" => app::SortColumn::Pid,
-            "cpu" | "cpu%" => app::SortColumn::Cpu,
-            "mem" | "mem%" | "memory" => app::SortColumn::Mem,
-            "time" => app::SortColumn::Time,
-            "command" | "cmd" => app::SortColumn::Command,
-            "user" => app::SortColumn::User,
-            "ppid" => app::SortColumn::PPid,
-            "threads" | "thr" => app::SortColumn::Threads,
-            _ => return Err(format!("Unknown sort column: {sort}").into()),
-        };
+        if sort.eq_ignore_ascii_case("help") {
+            let names: Vec<&str> = app::SortColumn::all().iter().map(|c| c.name()).collect();
+            return Err(format!("Available sort columns: {}", names.join(", ")).into());
+        }
+        let col = app::SortColumn::from_cli_name(sort)
+            .ok_or_else(|| format!("Unknown sort column: {sort} (use -s help to list columns)"))?;
+        app.sort_column = col;
+        app.sort_ascending = col.default_ascending();
     }
 
     // Apply filter from CLI
@@ -802,6 +826,9 @@ fn run_tui_inner(
         app.apply_hardware_default_columns();
     }
     *process_count = app.processes.len();
+    if app.max_iterations == Some(0) {
+        return Ok(());
+    }
 
     // Create benchmark stats if in benchmark mode
     *bench_stats = benchmark_mode.map(|_| BenchmarkStats::new());
@@ -1087,10 +1114,32 @@ fn run_app(
             }
         }
 
+        // Sync runtime mouse capture when toggled in F2 Setup.
+        let want_mouse = app.config.mouse_enabled;
+        let have_mouse = MOUSE_CAPTURE_ENABLED.load(Ordering::Relaxed);
+        if want_mouse != have_mouse {
+            if want_mouse {
+                let _ = execute!(io::stdout(), EnableMouseCapture);
+                MOUSE_CAPTURE_ENABLED.store(true, Ordering::Relaxed);
+            } else {
+                let _ = execute!(io::stdout(), DisableMouseCapture);
+                MOUSE_CAPTURE_ENABLED.store(false, Ordering::Relaxed);
+            }
+        }
+
         // Refresh I/O counters when process info dialog is open (at tick rate, even when paused)
         if last_tick.elapsed() >= tick_rate {
             if matches!(app.dialog, app::DialogState::ProcessInfo { .. }) {
                 app.refresh_process_info_io();
+                needs_redraw = true;
+            }
+
+            // Expire transient status messages even while paused (leave last_error
+            // open until explicitly dismissed so scrollable error dialogs aren't cut short).
+            if let Some((_, ts)) = &app.status_message
+                && ts.elapsed() >= Duration::from_secs(3)
+            {
+                app.status_message = None;
                 needs_redraw = true;
             }
 

@@ -600,6 +600,10 @@ impl<'a> From<Span<'a>> for Text<'a> {
 /// and regional-indicator flag pairs (8 B). Longer grapheme clusters (ZWJ
 /// sequences) fall back to the heap.
 const SYMBOL_INLINE_CAP: usize = 15;
+const _: () = assert!(
+    std::mem::size_of::<usize>() == 8,
+    "Symbol inline layout assumes 64-bit usize (head: 8B + tail: 7B = 15B)"
+);
 
 /// Longest symbol a cell keeps, in UTF-8 bytes. A cell shows one grapheme
 /// cluster, and real clusters (ZWJ emoji, Indic conjuncts, stacked combining
@@ -919,12 +923,14 @@ impl BufferCell {
     pub fn set_symbol(&mut self, symbol: &str) -> &mut Self {
         self.symbol.clear();
         self.symbol.push_sanitized_str(symbol);
+        self.is_continuation = false;
         self
     }
 
     pub fn set_char(&mut self, ch: char) -> &mut Self {
         self.symbol.clear();
         self.symbol.push_sanitized_char(ch);
+        self.is_continuation = false;
         self
     }
 
@@ -1745,107 +1751,162 @@ pub(crate) fn diff_frame(
         return Ok(false);
     }
 
-    sink.set_attribute(Attribute::Reset)?;
-    sink.set_fg(Color::Reset)?;
-    sink.set_bg(Color::Reset)?;
-    let mut last_fg = Color::Reset;
-    let mut last_bg = Color::Reset;
-    let mut last_modifier = Modifier::empty();
-
-    for row in 0..back.row_flags.len() {
-        if back.row_flags[row] & ROW_DIRTY == 0 {
-            continue;
-        }
-        back.row_flags[row] &= !ROW_DIRTY;
-        normalize_wide_row(back, row);
-
-        let range = back.row_range(row);
-        // Dirty is conservative (a repaint may reproduce the same cells).
-        if front.content.get(range.clone()) == back.content.get(range.clone()) {
-            continue;
-        }
-        let y = back.area.y + row as u16;
-        let base = range.start;
-        let width = range.len();
-        let mut need_move = true;
-        for x in 0..width {
-            let i = base + x;
-            let cell = &back.content[i];
-            if cell.is_continuation {
-                // Printed with its lead; the cursor is no longer sequential.
-                if front.content[i] != *cell {
-                    front.content[i].clone_from(cell);
-                }
-                need_move = true;
-                continue;
-            }
-            // A lead that is unchanged still has to be printed again when one
-            // of its continuation cells differs on screen.
-            let changed = front.content[i] != *cell
-                || (x + 1..width)
-                    .take_while(|&j| back.content[base + j].is_continuation)
-                    .any(|j| front.content[base + j] != back.content[base + j]);
-            if !changed {
-                need_move = true;
-                continue;
-            }
-
-            if need_move {
-                sink.move_to(back.area.x + x as u16, y)?;
-                need_move = false;
-            }
-            if cell.fg != last_fg {
-                sink.set_fg(cell.fg)?;
-                last_fg = cell.fg;
-            }
-            if cell.bg != last_bg {
-                sink.set_bg(cell.bg)?;
-                last_bg = cell.bg;
-            }
-            if cell.modifier != last_modifier {
-                // Only reset if we're removing attributes; add new ones directly
-                let removed = last_modifier.difference(cell.modifier);
-                if !removed.is_empty() {
-                    // Must reset to remove attributes, then re-apply what's needed
-                    sink.set_attribute(Attribute::Reset)?;
-                    sink.set_fg(cell.fg)?;
-                    sink.set_bg(cell.bg)?;
-                    last_fg = cell.fg;
-                    last_bg = cell.bg;
-                }
-                // Apply active modifiers (only new ones if no reset, all if reset occurred)
-                let to_apply = if removed.is_empty() {
-                    cell.modifier.difference(last_modifier)
-                } else {
-                    cell.modifier
-                };
-                for (flag, attribute) in [
-                    (Modifier::BOLD, Attribute::Bold),
-                    (Modifier::DIM, Attribute::Dim),
-                    (Modifier::ITALIC, Attribute::Italic),
-                    (Modifier::UNDERLINED, Attribute::Underlined),
-                    (Modifier::REVERSED, Attribute::Reverse),
-                ] {
-                    if to_apply.contains(flag) {
-                        sink.set_attribute(attribute)?;
-                    }
-                }
-                last_modifier = cell.modifier;
-            }
-
-            // Print the character. Defense-in-depth: cells are sanitized at
-            // write time, but sanitize again here so direct buffer mutation
-            // can never emit process-controlled ESC/C0/C1 controls.
-            let symbol = sanitized_terminal_symbol(&cell.symbol);
-            sink.print(symbol.as_ref())?;
-            front.content[i].clone_from(cell);
-        }
+    thread_local! {
+        static RUN_BUF: std::cell::RefCell<String> =
+            std::cell::RefCell::new(String::with_capacity(256));
     }
 
-    sink.set_attribute(Attribute::Reset)?;
-    sink.set_fg(Color::Reset)?;
-    sink.set_bg(Color::Reset)?;
-    Ok(true)
+    RUN_BUF.with(|run_cell| -> io::Result<bool> {
+        let mut run_buf = run_cell.borrow_mut();
+        run_buf.clear();
+
+        let mut wrote_any = false;
+        let mut last_fg = Color::Reset;
+        let mut last_bg = Color::Reset;
+        let mut last_modifier = Modifier::empty();
+
+        for row in 0..back.row_flags.len() {
+            if back.row_flags[row] & ROW_DIRTY == 0 {
+                continue;
+            }
+            back.row_flags[row] &= !ROW_DIRTY;
+            normalize_wide_row(back, row);
+
+            let range = back.row_range(row);
+            // Dirty is conservative (a repaint may reproduce the same cells).
+            if front.content.get(range.clone()) == back.content.get(range.clone()) {
+                continue;
+            }
+            let y = back.area.y + row as u16;
+            let base = range.start;
+            let width = range.len();
+            let mut cursor_x: Option<usize> = None;
+            for x in 0..width {
+                let i = base + x;
+                let cell = &back.content[i];
+                if cell.is_continuation {
+                    // Printed with its lead; keep cursor_x untouched because the
+                    // terminal already advanced past the continuation column.
+                    if front.content[i] != *cell {
+                        front.content[i].clone_from(cell);
+                    }
+                    continue;
+                }
+                // A lead that is unchanged still has to be printed again when one
+                // of its continuation cells differs on screen.
+                let cont_len = (x + 1..width)
+                    .take_while(|&j| back.content[base + j].is_continuation)
+                    .count();
+                let changed = front.content[i] != *cell
+                    || (x + 1..x + 1 + cont_len)
+                        .any(|j| front.content[base + j] != back.content[base + j]);
+                if !changed {
+                    if !run_buf.is_empty() {
+                        sink.print(&run_buf)?;
+                        run_buf.clear();
+                    }
+                    cursor_x = None;
+                    continue;
+                }
+
+                if !wrote_any {
+                    sink.set_attribute(Attribute::Reset)?;
+                    sink.set_fg(Color::Reset)?;
+                    sink.set_bg(Color::Reset)?;
+                    wrote_any = true;
+                }
+
+                let need_move = cursor_x != Some(x);
+                let style_changed =
+                    cell.fg != last_fg || cell.bg != last_bg || cell.modifier != last_modifier;
+                if (need_move || style_changed) && !run_buf.is_empty() {
+                    sink.print(&run_buf)?;
+                    run_buf.clear();
+                }
+
+                if need_move {
+                    sink.move_to(back.area.x + x as u16, y)?;
+                }
+
+                // Reorder modifier removal BEFORE fg/bg emission so Attribute::Reset
+                // never wipes colors we just sent on this cell.
+                if cell.modifier != last_modifier {
+                    let removed = last_modifier.difference(cell.modifier);
+                    let mut did_reset = false;
+                    if !removed.is_empty() {
+                        if (Modifier::BOLD | Modifier::DIM).contains(removed)
+                            && !cell.modifier.intersects(Modifier::BOLD | Modifier::DIM)
+                        {
+                            // SGR 22 clears bold/dim without disturbing fg/bg or other attrs.
+                            sink.set_attribute(Attribute::NormalIntensity)?;
+                        } else {
+                            sink.set_attribute(Attribute::Reset)?;
+                            last_fg = Color::Reset;
+                            last_bg = Color::Reset;
+                            did_reset = true;
+                        }
+                    }
+                    if cell.fg != last_fg {
+                        sink.set_fg(cell.fg)?;
+                        last_fg = cell.fg;
+                    }
+                    if cell.bg != last_bg {
+                        sink.set_bg(cell.bg)?;
+                        last_bg = cell.bg;
+                    }
+                    let to_apply = if did_reset {
+                        cell.modifier
+                    } else {
+                        cell.modifier.difference(last_modifier)
+                    };
+                    for (flag, attribute) in [
+                        (Modifier::BOLD, Attribute::Bold),
+                        (Modifier::DIM, Attribute::Dim),
+                        (Modifier::ITALIC, Attribute::Italic),
+                        (Modifier::UNDERLINED, Attribute::Underlined),
+                        (Modifier::SLOW_BLINK, Attribute::SlowBlink),
+                        (Modifier::RAPID_BLINK, Attribute::RapidBlink),
+                        (Modifier::REVERSED, Attribute::Reverse),
+                        (Modifier::HIDDEN, Attribute::Hidden),
+                        (Modifier::CROSSED_OUT, Attribute::CrossedOut),
+                    ] {
+                        if to_apply.contains(flag) {
+                            sink.set_attribute(attribute)?;
+                        }
+                    }
+                    last_modifier = cell.modifier;
+                } else if style_changed {
+                    if cell.fg != last_fg {
+                        sink.set_fg(cell.fg)?;
+                        last_fg = cell.fg;
+                    }
+                    if cell.bg != last_bg {
+                        sink.set_bg(cell.bg)?;
+                        last_bg = cell.bg;
+                    }
+                }
+
+                // Batch contiguous same-style cells into one print call.
+                let symbol = sanitized_terminal_symbol(&cell.symbol);
+                run_buf.push_str(symbol.as_ref());
+                front.content[i].clone_from(cell);
+                cursor_x = Some(x + 1 + cont_len);
+            }
+            if !run_buf.is_empty() {
+                sink.print(&run_buf)?;
+                run_buf.clear();
+            }
+        }
+
+        if !wrote_any {
+            return Ok(false);
+        }
+
+        sink.set_attribute(Attribute::Reset)?;
+        sink.set_fg(Color::Reset)?;
+        sink.set_bg(Color::Reset)?;
+        Ok(true)
+    })
 }
 
 /// Timing and volume of the last `Terminal::draw` (benchmark reporting).
@@ -1909,10 +1970,11 @@ impl ConsoleSize {
             let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
             if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) }.is_ok() {
                 let window = info.srWindow;
-                return Ok((
-                    (window.Right - window.Left + 1) as u16,
-                    (window.Bottom - window.Top + 1) as u16,
-                ));
+                // Guard against degenerate/minimized rects where Right < Left or
+                // Bottom < Top (which would otherwise wrap i16 -> ~65535u16 and OOM).
+                let width = (i32::from(window.Right) - i32::from(window.Left) + 1).max(1) as u16;
+                let height = (i32::from(window.Bottom) - i32::from(window.Top) + 1).max(1) as u16;
+                return Ok((width, height));
             }
         }
         terminal::size()
@@ -3286,20 +3348,23 @@ mod tests {
             Ok(())
         }
         fn print(&mut self, symbol: &str) -> io::Result<()> {
+            use unicode_segmentation::UnicodeSegmentation;
             self.prints += 1;
-            let (x, y) = self.cursor;
-            let width = usize::from(terminal_symbol_width(symbol).max(1));
-            if x >= self.width {
-                return Ok(());
+            for grapheme in symbol.graphemes(true) {
+                let (x, y) = self.cursor;
+                let width = usize::from(terminal_symbol_width(grapheme).max(1));
+                if x >= self.width {
+                    return Ok(());
+                }
+                for column in x..(x + width).min(self.width) {
+                    self.erase_glyph_at(column, y);
+                }
+                self.rows[y][x] = (grapheme.to_string(), false);
+                for column in x + 1..(x + width).min(self.width) {
+                    self.rows[y][column] = (String::new(), true);
+                }
+                self.cursor.0 = x + width;
             }
-            for column in x..(x + width).min(self.width) {
-                self.erase_glyph_at(column, y);
-            }
-            self.rows[y][x] = (symbol.to_string(), false);
-            for column in x + 1..(x + width).min(self.width) {
-                self.rows[y][column] = (String::new(), true);
-            }
-            self.cursor.0 = x + width;
             Ok(())
         }
     }

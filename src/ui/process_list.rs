@@ -1,5 +1,5 @@
 use crate::terminal::{
-    Constraint, Frame, Modifier, Rect, RowSeg, RowSpec, Span, Style, resolve_column_widths,
+    Color, Constraint, Frame, Modifier, Rect, RowSeg, RowSpec, Span, Style, resolve_column_widths,
 };
 
 use crate::app::{App, SortColumn};
@@ -384,34 +384,54 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         .bg(theme.header_bg)
         .add_modifier(Modifier::BOLD);
 
+    thread_local! {
+        static ROW_CELL_ENDS: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static ROW_SEGS: std::cell::RefCell<Vec<RowSeg<'static>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static ROW_WIDTHS: std::cell::RefCell<Vec<u16>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     // Reuse the widths Layout::split already resolved for this frame's click
     // regions (ui::draw -> app.ui_bounds.columns) so paint and hit-testing
     // cannot drift apart; otherwise resolve the constraints `ui::draw` passed.
-    let mut widths: Vec<u16> = if app.ui_bounds.columns.len() == visible_columns.len() {
-        app.ui_bounds.columns.iter().map(|b| b.width).collect()
+    let mut widths = ROW_WIDTHS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    widths.clear();
+    if app.ui_bounds.columns.len() == visible_columns.len() {
+        widths.extend(app.ui_bounds.columns.iter().map(|b| b.width));
     } else {
-        Vec::new()
-    };
-    if widths.is_empty() {
         widths = resolve_column_widths(column_widths, COLUMN_SPACING, area.width);
     }
 
     // Each row's spans go into one buffer (cell boundaries in `cell_ends`)
     // and the row is painted as soon as it is built, so rows need no Row,
-    // Cell or Line of their own: the buffers are reused for every row.
+    // Cell or Line of their own: the buffers are reused across rows and frames.
     let mut spans: Vec<Span<'a>> = Vec::with_capacity(visible_columns.len() * 2 + 8);
-    let mut cell_ends: Vec<usize> = Vec::with_capacity(visible_columns.len());
-    let mut segs: Vec<RowSeg<'static>> = Vec::with_capacity(visible_columns.len());
+    let mut cell_ends = ROW_CELL_ENDS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    cell_ends.clear();
+    let mut segs = ROW_SEGS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    segs.clear();
 
-    // Header with sort indicator: two borrowed spans per column.
+    // Header with sort indicator: highlight active sort column (htop PANEL_HEADER_FOCUS).
+    let active_header_style = Style::default()
+        .fg(theme.header_key_fg)
+        .bg(theme.header_key_bg)
+        .add_modifier(Modifier::BOLD);
     for col in visible_columns {
-        let indicator = if *col == app.sort_column {
+        let is_sorted = *col == app.sort_column;
+        let indicator = if is_sorted {
             if app.sort_ascending { "▲" } else { "▼" }
         } else {
             ""
         };
-        spans.push(Span::raw(col.name()));
-        spans.push(Span::raw(indicator));
+        if is_sorted {
+            spans.push(Span::styled(col.name(), active_header_style));
+            spans.push(Span::styled(indicator, active_header_style));
+        } else {
+            spans.push(Span::raw(col.name()));
+            spans.push(Span::raw(indicator));
+        }
         cell_ends.push(spans.len());
     }
     paint_table_row(
@@ -538,100 +558,78 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                 // 3. If !highlight_basename: everything in PROCESS (white)
                 // 4. Bold red for updated/deleted executables (FAILED_READ) overrides above
 
-                // Check for shadow path prefix (C:\Windows\, C:\Program Files\, etc.)
+                // Compute all byte ranges on the UNSCROLLED `display_command` first,
+                // then clip each styled segment against `scroll_byte` (a guaranteed
+                // char boundary) so horizontal scrolling never panics mid-UTF-8-char
+                // and never shifts shadow/basename/quoted-exe boundaries.
                 let shadow_prefix_len = if app.config.show_program_path {
                     get_shadow_prefix_len(display_command)
                 } else {
                     0
                 };
-
-                // Find basename position (after last path separator)
-                let basename_start = display_command
+                let exe_end = split_executable_end(display_command);
+                let basename_start = display_command[..exe_end]
                     .rfind(['\\', '/'])
                     .map(|i| i + 1)
                     .unwrap_or(0);
+                let scroll_byte = if app.command_scroll > 0 {
+                    display_command
+                        .char_indices()
+                        .nth(app.command_scroll)
+                        .map(|(byte_idx, _)| byte_idx)
+                        .unwrap_or(display_command.len())
+                } else {
+                    0
+                };
+                let mut push_clipped = |start: usize, end: usize, style: Style| {
+                    let s = start.max(scroll_byte);
+                    if s < end {
+                        out.push(Span::styled(&display_command[s..end], style));
+                    }
+                };
 
                 // Determine colors based on state
                 let is_deleted_or_updated = proc.exe_updated || proc.exe_deleted;
+                let normal_style = Style::default().fg(if is_selected {
+                    theme.selection_fg
+                } else {
+                    theme.process
+                });
+                let shadow_style = Style::default().fg(if is_selected {
+                    theme.selection_fg
+                } else {
+                    theme.process_shadow
+                });
+                let (basename_color, basename_bold) = if is_selected {
+                    (theme.selection_fg, false)
+                } else if is_deleted_or_updated {
+                    (theme.failed_read, true) // htop: FAILED_READ = A_BOLD | Red
+                } else if app.config.highlight_basename {
+                    (theme.process_basename, true) // htop: PROCESS_BASENAME = A_BOLD | Cyan
+                } else {
+                    (theme.process, false) // htop default: PROCESS = A_NORMAL
+                };
+                let basename_style = if basename_bold {
+                    Style::default()
+                        .fg(basename_color)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(basename_color)
+                };
 
                 if app.config.show_program_path && basename_start > 0 {
-                    // Showing full path - split into parts
                     let path_end = basename_start;
-
-                    // Part 1: Shadow prefix (if any) in grey
                     if shadow_prefix_len > 0 && shadow_prefix_len <= path_end {
-                        // Borrow the path slices directly (no allocation)
-                        out.push(Span::styled(
-                            &display_command[..shadow_prefix_len],
-                            Style::default().fg(if is_selected {
-                                theme.selection_fg
-                            } else {
-                                theme.process_shadow
-                            }),
-                        ));
-                        // Part 2: Rest of path (after shadow, before basename) in normal color
-                        if shadow_prefix_len < path_end {
-                            out.push(Span::styled(
-                                &display_command[shadow_prefix_len..path_end],
-                                Style::default().fg(if is_selected {
-                                    theme.selection_fg
-                                } else {
-                                    theme.process
-                                }),
-                            ));
-                        }
+                        push_clipped(0, shadow_prefix_len, shadow_style);
+                        push_clipped(shadow_prefix_len, path_end, normal_style);
                     } else {
-                        // No shadow prefix, just path in normal color
-                        out.push(Span::styled(
-                            &display_command[..path_end],
-                            Style::default().fg(if is_selected {
-                                theme.selection_fg
-                            } else {
-                                theme.process
-                            }),
-                        ));
+                        push_clipped(0, path_end, normal_style);
                     }
-
-                    // Part 3: Basename - color depends on state and highlight_basename setting
-                    let (basename_color, basename_bold) = if is_selected {
-                        (theme.selection_fg, false)
-                    } else if is_deleted_or_updated {
-                        (theme.failed_read, true) // htop: FAILED_READ = A_BOLD | Red
-                    } else if app.config.highlight_basename {
-                        (theme.process_basename, true) // htop: PROCESS_BASENAME = A_BOLD | Cyan
-                    } else {
-                        (theme.process, false) // htop default: PROCESS = A_NORMAL
-                    };
-
-                    let basename_style = if basename_bold {
-                        Style::default()
-                            .fg(basename_color)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(basename_color)
-                    };
-                    out.push(Span::styled(
-                        &display_command[basename_start..],
-                        basename_style,
-                    ));
+                    push_clipped(basename_start, exe_end, basename_style);
+                    push_clipped(exe_end, display_command.len(), normal_style);
                 } else {
-                    // Not showing path, or no path separator - show as single span
-                    let (color, bold) = if is_selected {
-                        (theme.selection_fg, false)
-                    } else if is_deleted_or_updated {
-                        (theme.failed_read, true)
-                    } else if app.config.highlight_basename {
-                        (theme.process_basename, true)
-                    } else {
-                        (theme.process, false)
-                    };
-
-                    let style = if bold {
-                        Style::default().fg(color).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(color)
-                    };
-                    out.push(Span::styled(display_command, style));
+                    push_clipped(0, exe_end, basename_style);
+                    push_clipped(exe_end, display_command.len(), normal_style);
                 }
 
                 return;
@@ -671,7 +669,14 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     } else {
                         theme.user_color
                     };
-                    (fmt!("{:10}", truncate_str(&proc.user, 10)), user_color)
+                    let mut padded = pooled_string();
+                    let truncated = truncate_str(&proc.user, 10);
+                    padded.push_str(&truncated);
+                    let w = unicode_width::UnicodeWidthStr::width(&*truncated);
+                    if w < 10 {
+                        padded.extend(std::iter::repeat_n(' ', 10 - w));
+                    }
+                    (padded, user_color)
                 }
                 SortColumn::Priority => (
                     fmt!("{:>3}", proc.priority),
@@ -784,10 +789,13 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     (fmt_tenths!(proc.mem_percent, 5), color)
                 }
                 SortColumn::Time => {
-                    // htop: Multi-colored time display (when highlight_large_numbers enabled)
+                    // htop: Multi-colored time display (when highlight_large_numbers enabled).
+                    // Split secs/nanos before multiplying by 100 to avoid u64 overflow at >584 CPU-years.
+                    let dur = std::time::Duration::from_secs(proc.cpu_time / 10_000_000)
+                        + std::time::Duration::from_nanos((proc.cpu_time % 10_000_000) * 100);
                     push_time_colored(
                         out,
-                        std::time::Duration::from_nanos(proc.cpu_time * 100),
+                        dur,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -997,9 +1005,6 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                 Style::default().fg(color).add_modifier(Modifier::BOLD)
             } else if *col == SortColumn::Priority && proc.priority > 8 {
                 Style::default().fg(color).add_modifier(Modifier::BOLD)
-            } else if *col == SortColumn::Res && proc.resident_mem >= 1_073_741_824 {
-                // Bold for processes using > 1GB memory
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(color)
             };
@@ -1016,27 +1021,43 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         let is_new_process = app.config.highlight_new_processes
             && proc.start_time > 0
             && now_secs.saturating_sub(u64::from(proc.start_time)) < highlight_duration_secs;
+        let is_followed = is_selected && app.follow_pid == Some(proc.identity());
 
         // Row styling - always set background from theme
         // htop uses A_BOLD for selected and tagged processes
-        // Priority: selected > search match > tagged > new process > normal
-        let row_style = if is_selected {
+        // Priority: followed/selected > search match > tagged > new process > normal
+        let row_style = if is_followed {
+            for span in &mut spans {
+                span.style.fg = Some(theme.selection_follow_fg);
+            }
+            Style::default()
+                .fg(theme.selection_follow_fg)
+                .bg(theme.selection_follow_bg)
+                .add_modifier(Modifier::BOLD)
+        } else if is_selected {
             Style::default()
                 .bg(theme.selection_bg)
                 .add_modifier(Modifier::BOLD)
         } else if matches_search {
-            Style::default().bg(theme.search_match)
+            for span in &mut spans {
+                span.style.fg = Some(Color::Black);
+            }
+            Style::default().fg(Color::Black).bg(theme.search_match)
         } else if is_tagged {
-            // htop: PROCESS_TAG = A_BOLD | ColorPair(Yellow, Black)
+            // htop: PROCESS_TAG = A_BOLD | Yellow across the entire row
+            for span in &mut spans {
+                span.style.fg = Some(theme.process_tag);
+            }
             Style::default()
                 .fg(theme.process_tag)
                 .bg(theme.background)
                 .add_modifier(Modifier::BOLD)
         } else if is_new_process {
-            // htop: PROCESS_NEW = ColorPair(Black, Green). Only the green
-            // background is applied here: every cell span carries its own
-            // per-column foreground, which overrides any row-level fg.
-            Style::default().bg(theme.new_process)
+            // htop: PROCESS_NEW = ColorPair(Black, Green)
+            for span in &mut spans {
+                span.style.fg = Some(Color::Black);
+            }
+            Style::default().fg(Color::Black).bg(theme.new_process)
         } else {
             Style::default().bg(theme.background)
         };
@@ -1048,10 +1069,35 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         cell_ends.clear();
         y = y.saturating_add(1);
     }
+
+    ROW_WIDTHS.with(|c| *c.borrow_mut() = widths);
+    ROW_CELL_ENDS.with(|c| *c.borrow_mut() = cell_ends);
+    ROW_SEGS.with(|c| *c.borrow_mut() = segs);
 }
 
 /// Gap between table columns.
 const COLUMN_SPACING: u16 = 1;
+
+/// Return the byte index where the executable path ends and command-line
+/// arguments begin. Handles quoted executables (`"C:\Program Files\app.exe" --arg`)
+/// as well as unquoted paths (`C:\Windows\System32\svchost.exe -k netsvcs`).
+fn split_executable_end(cmd: &str) -> usize {
+    if let Some(rest) = cmd.strip_prefix('"') {
+        if let Some(end_quote) = rest.find('"') {
+            return end_quote + 2;
+        }
+        return cmd.len();
+    }
+    // Check for `.exe ` (case-insensitive) first so paths with spaces like
+    // `C:\Program Files\Foo\bar.exe --flag` split cleanly after `.exe`.
+    let bytes = cmd.as_bytes();
+    for i in 0..bytes.len().saturating_sub(4) {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b".exe") && bytes[i + 4].is_ascii_whitespace() {
+            return i + 4;
+        }
+    }
+    cmd.find(char::is_whitespace).unwrap_or(cmd.len())
+}
 
 /// Paint one table row (a plain, borderless table's header or data row):
 /// cell `i` holds `spans[cell_ends[i - 1]..cell_ends[i]]` and sits at its

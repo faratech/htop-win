@@ -2,28 +2,28 @@
 //! This is significantly faster than sysinfo as it gets all process info in a single syscall.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Win32::Foundation::{HANDLE, UNICODE_STRING};
 
-// Reusable buffer for NtQuerySystemInformation to avoid repeated allocations.
+// Reusable 8-byte-aligned buffer for NtQuerySystemInformation to avoid repeated
+// allocations and guarantee alignment of `SystemProcessInfo` on 32-bit targets.
 // Starts at 256 KB (typical lists are ~400 KB, so one grow usually happens)
 // instead of eagerly holding a full 1 MiB; the loop below grows on demand.
 thread_local! {
-    static QUERY_BUFFER: std::cell::RefCell<Vec<usize>> =
-        std::cell::RefCell::new(Vec::with_capacity(bytes_to_words(256 * 1024)));
+    static QUERY_BUFFER: std::cell::RefCell<Vec<u64>> =
+        std::cell::RefCell::new(Vec::with_capacity(bytes_to_qwords(256 * 1024)));
 }
 
 #[inline]
-fn bytes_to_words(bytes: usize) -> usize {
-    bytes.div_ceil(std::mem::size_of::<usize>())
+fn bytes_to_qwords(bytes: usize) -> usize {
+    bytes.div_ceil(std::mem::size_of::<u64>())
 }
 
-/// Wrapper around raw SystemProcessInfo to provide safe accessors
+/// Wrapper around raw SystemProcessInfo and its trailing SYSTEM_THREAD_INFORMATION array.
 pub struct SystemProcess<'a> {
     info: &'a SystemProcessInfo,
+    threads: &'a [SystemThreadInfo],
 }
 
 impl<'a> SystemProcess<'a> {
@@ -60,23 +60,51 @@ impl<'a> SystemProcess<'a> {
     }
 
     pub fn kernel_time(&self) -> u64 {
-        self.info.kernel_time as u64
+        self.info.kernel_time.max(0) as u64
     }
 
     pub fn user_time(&self) -> u64 {
-        self.info.user_time as u64
+        self.info.user_time.max(0) as u64
     }
 
     pub fn create_time(&self) -> u64 {
-        self.info.create_time as u64
+        self.info.create_time.max(0) as u64
     }
 
     pub fn read_bytes(&self) -> u64 {
-        self.info.read_transfer_count as u64
+        self.info.read_transfer_count.max(0) as u64
     }
 
     pub fn write_bytes(&self) -> u64 {
-        self.info.write_transfer_count as u64
+        self.info.write_transfer_count.max(0) as u64
+    }
+
+    /// Derive Linux-htop-style single-char process state from inline
+    /// `SYSTEM_THREAD_INFORMATION` records returned in the same syscall:
+    /// - `'Z'`: zero threads (terminating/zombie)
+    /// - `'R'`: at least one thread is Running (2) or Ready (1)
+    /// - `'T'`: all threads are Waiting (5) with WaitReason == Suspended (5)
+    /// - `'S'`: sleeping / waiting
+    pub fn status(&self) -> u8 {
+        if self.threads.is_empty() {
+            return if self.info.number_of_threads == 0 {
+                b'Z'
+            } else {
+                b'S'
+            };
+        }
+        let mut all_suspended = true;
+        for t in self.threads {
+            // KTHREAD_STATE: Ready = 1, Running = 2, Waiting = 5
+            if t.thread_state == 2 || t.thread_state == 1 {
+                return b'R';
+            }
+            // KWAIT_REASON: Suspended = 5
+            if !(t.thread_state == 5 && t.wait_reason == 5) {
+                all_suspended = false;
+            }
+        }
+        if all_suspended { b'T' } else { b'S' }
     }
 
     /// Extract name - allocates a new String
@@ -88,18 +116,20 @@ impl<'a> SystemProcess<'a> {
                     (self.info.image_name.Length / 2) as usize,
                 )
             };
-            OsString::from_wide(slice).to_string_lossy().into_owned()
-        } else if self.info.unique_process_id.0 as usize == 0 {
-            "System Idle Process".to_string()
+            String::from_utf16_lossy(slice)
         } else {
-            "System".to_string()
+            match self.pid() {
+                0 => "System Idle Process".to_string(),
+                4 => "System".to_string(),
+                _ => "<unknown>".to_string(),
+            }
         }
     }
 }
 
 /// Iterator over system processes
 pub struct SystemProcessIterator<'a> {
-    buffer: &'a [usize],
+    buffer: &'a [u64],
     byte_len: usize,
     offset: usize,
     finished: bool,
@@ -113,7 +143,12 @@ impl<'a> Iterator for SystemProcessIterator<'a> {
             return None;
         }
 
-        if self.offset + std::mem::size_of::<SystemProcessInfo>() > self.byte_len {
+        let align = std::mem::align_of::<SystemProcessInfo>();
+        let end = self
+            .offset
+            .checked_add(std::mem::size_of::<SystemProcessInfo>())?;
+        if end > self.byte_len || !self.offset.is_multiple_of(align) {
+            self.finished = true;
             return None;
         }
 
@@ -121,19 +156,53 @@ impl<'a> Iterator for SystemProcessIterator<'a> {
             &*((self.buffer.as_ptr() as *const u8).add(self.offset) as *const SystemProcessInfo)
         };
 
+        let entry_end = if proc_info.next_entry_offset == 0 {
+            self.byte_len
+        } else {
+            self.offset
+                .saturating_add(proc_info.next_entry_offset as usize)
+                .min(self.byte_len)
+        };
+        let threads_offset = self.offset + std::mem::size_of::<SystemProcessInfo>();
+        let thread_size = std::mem::size_of::<SystemThreadInfo>();
+        let max_threads = entry_end.saturating_sub(threads_offset) / thread_size;
+        let thread_count = (proc_info.number_of_threads as usize).min(max_threads);
+        let threads = if thread_count > 0
+            && threads_offset.is_multiple_of(std::mem::align_of::<SystemThreadInfo>())
+        {
+            unsafe {
+                std::slice::from_raw_parts(
+                    (self.buffer.as_ptr() as *const u8).add(threads_offset)
+                        as *const SystemThreadInfo,
+                    thread_count,
+                )
+            }
+        } else {
+            &[]
+        };
+
         if proc_info.next_entry_offset == 0 {
             self.finished = true;
+        } else if let Some(next) = self
+            .offset
+            .checked_add(proc_info.next_entry_offset as usize)
+            && next > self.offset
+        {
+            self.offset = next;
         } else {
-            self.offset += proc_info.next_entry_offset as usize;
+            self.finished = true;
         }
 
-        Some(SystemProcess { info: proc_info })
+        Some(SystemProcess {
+            info: proc_info,
+            threads,
+        })
     }
 }
 
 /// Helper struct to access the process list
 pub struct SystemProcessList<'a> {
-    buffer: &'a [usize],
+    buffer: &'a [u64],
     byte_len: usize,
 }
 
@@ -160,7 +229,7 @@ where
 {
     QUERY_BUFFER.with(|buf| {
         let mut buffer = buf.borrow_mut();
-        let min_words = bytes_to_words(256 * 1024);
+        let min_words = bytes_to_qwords(256 * 1024);
         let cap = buffer.capacity();
         if cap < min_words {
             buffer.reserve(min_words - cap);
@@ -180,7 +249,7 @@ where
                 NtQuerySystemInformation(
                     SystemProcessInformation,
                     buffer.as_mut_ptr() as *mut _,
-                    (buffer.len() * std::mem::size_of::<usize>()) as u32,
+                    (buffer.len() * std::mem::size_of::<u64>()) as u32,
                     &mut return_length,
                 )
             };
@@ -191,10 +260,10 @@ where
 
             // STATUS_INFO_LENGTH_MISMATCH - need bigger buffer
             if status.0 as u32 == 0xC0000004 {
-                let current_bytes = buffer.len() * std::mem::size_of::<usize>();
+                let current_bytes = buffer.len() * std::mem::size_of::<u64>();
                 let requested = return_length as usize + 65536;
                 let next_bytes = (current_bytes.saturating_mul(2)).max(requested);
-                buffer.resize(bytes_to_words(next_bytes), 0);
+                buffer.resize(bytes_to_qwords(next_bytes), 0);
                 continue;
             }
 
@@ -204,9 +273,15 @@ where
             return None;
         }
 
+        let buf_bytes = buffer.len() * std::mem::size_of::<u64>();
+        let byte_len = if return_length > 0 {
+            (return_length as usize).min(buf_bytes)
+        } else {
+            buf_bytes
+        };
         Some(f(SystemProcessList {
             buffer: &buffer,
-            byte_len: buffer.len() * std::mem::size_of::<usize>(),
+            byte_len,
         }))
     })
 }
@@ -231,14 +306,7 @@ thread_local! {
     /// inside that closure.
     static PROCESS_RATES: std::cell::RefCell<ProcessRates> =
         std::cell::RefCell::new(ProcessRates::default());
-    /// Per-tick cache-update tuples (48 B/process), capacity kept.
-    static CACHE_UPDATES: std::cell::RefCell<Vec<CacheUpdate>> =
-        const { std::cell::RefCell::new(Vec::new()) };
 }
-
-/// (pid, kernel time, user time, create time, bytes read, bytes written),
-/// as `ProcessCache::update_times_batch_into` takes them.
-type CacheUpdate = (u32, u64, u64, u64, u64, u64);
 
 /// Runs `f` with the rate tables filled by the most recent
 /// [`calculate_process_rates`] call on this thread.
@@ -246,65 +314,28 @@ pub fn with_process_rates<R>(f: impl FnOnce(&ProcessRates) -> R) -> R {
     PROCESS_RATES.with(|rates| f(&rates.borrow()))
 }
 
-/// Calculate CPU percentages and I/O rates for all processes using cache deltas.
-/// `cpu_capacity_delta` is monotonic wall time multiplied by all logical CPUs,
-/// expressed in the same 100-nanosecond units as each process CPU counter.
-pub fn calculate_process_rates(list: &SystemProcessList, cpu_capacity_delta: u64) {
+/// Calculate CPU percentages and I/O rates for all processes using cache deltas
+/// in a single write-lock pass.
+pub fn calculate_process_rates(
+    list: &SystemProcessList,
+    cpu_capacity_delta: u64,
+    max_cpu_percent: f32,
+) {
     use super::cache::CACHE;
 
-    let now = std::time::Instant::now();
-
-    CACHE_UPDATES.with(|updates_cell| {
-        let mut updates = updates_cell.borrow_mut();
-        updates.clear();
-        PROCESS_RATES.with(|rates_cell| {
-            let mut rates = rates_cell.borrow_mut();
-            rates.cpu_percentages.clear();
-            CACHE.with_read(|cache_snapshot| {
-                for proc in list.iter() {
-                    let pid = proc.pid();
-                    let create_time = proc.create_time();
-
-                    if pid == 0 {
-                        rates.cpu_percentages.insert(0, 0.0);
-                        continue;
-                    }
-
-                    let total_time = proc.kernel_time() + proc.user_time();
-
-                    let cpu_percent = if let Some(entry) = cache_snapshot.get(&pid) {
-                        let prev_total = entry.kernel_time + entry.user_time;
-                        let time_delta = total_time.saturating_sub(prev_total);
-
-                        if entry.create_time == create_time
-                            && now > entry.cpu_time_updated
-                            && cpu_capacity_delta > 0
-                        {
-                            super::process_cpu_percentage(time_delta, cpu_capacity_delta)
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    };
-
-                    rates.cpu_percentages.insert(pid, cpu_percent);
-
-                    updates.push((
-                        pid,
-                        proc.kernel_time(),
-                        proc.user_time(),
-                        proc.create_time(),
-                        proc.read_bytes(),
-                        proc.write_bytes(),
-                    ));
-                }
-            });
-
-            // Batch update cache and collect I/O rates in place (outside the
-            // with_read closure; the entries lock is not re-entered here).
-            CACHE.update_times_batch_into(&updates, &mut rates.io_rates);
-        });
+    PROCESS_RATES.with(|rates_cell| {
+        let mut rates = rates_cell.borrow_mut();
+        let ProcessRates {
+            cpu_percentages,
+            io_rates,
+        } = &mut *rates;
+        CACHE.update_and_compute_rates(
+            list,
+            cpu_capacity_delta,
+            max_cpu_percent,
+            cpu_percentages,
+            io_rates,
+        );
     });
 }
 
@@ -358,6 +389,24 @@ struct SystemProcessInfo {
     other_transfer_count: i64,
 }
 
+/// `SYSTEM_THREAD_INFORMATION` layout immediately following `SystemProcessInfo`
+/// in `NtQuerySystemInformation(SystemProcessInformation)` output.
+#[repr(C)]
+struct SystemThreadInfo {
+    kernel_time: i64,
+    user_time: i64,
+    create_time: i64,
+    wait_time: u32,
+    start_address: *const std::ffi::c_void,
+    client_id_unique_process: HANDLE,
+    client_id_unique_thread: HANDLE,
+    priority: i32,
+    base_priority: i32,
+    context_switches: u32,
+    thread_state: u32,
+    wait_reason: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,7 +418,10 @@ mod tests {
         raw.virtual_size = 1 << 30;
         raw.pagefile_usage = 1 << 20;
         raw.working_set_size = 1 << 19;
-        let process = SystemProcess { info: &raw };
+        let process = SystemProcess {
+            info: &raw,
+            threads: &[],
+        };
         assert_eq!(process.virtual_size(), 1 << 30);
         assert_eq!(process.working_set(), 1 << 19);
         let info = crate::system::ProcessInfo::from_raw(&process, 0.0, 1 << 32);

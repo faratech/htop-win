@@ -218,10 +218,15 @@ impl<'a> Parser<'a> {
         if self.peek()? == '-' {
             self.advance();
         }
-        // Integer part
+        // Integer part: JSON requires at least one digit before any fraction or exponent.
+        let int_start = self.pos;
         while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
             self.advance();
         }
+        if self.pos == int_start {
+            return None;
+        }
+        let mut is_float = false;
         // Fraction and exponent (hand-edited configs may contain "1500.0"
         // or "1.5e3"; rejecting them failed the whole document). Both are only
         // consumed when well-formed, so "1." stays a parse error.
@@ -229,6 +234,7 @@ impl<'a> Parser<'a> {
             && self.input[self.pos + 1..].starts_with(|c: char| c.is_ascii_digit())
         {
             // safe: '.' is single-byte, so pos + 1 is a char boundary
+            is_float = true;
             self.advance();
             while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
                 self.advance();
@@ -245,7 +251,9 @@ impl<'a> Parser<'a> {
                 self.advance();
                 any_digit = true;
             }
-            if !any_digit {
+            if any_digit {
+                is_float = true;
+            } else {
                 self.pos = saved; // not an exponent after all ("1e" is garbage)
             }
         }
@@ -253,13 +261,20 @@ impl<'a> Parser<'a> {
         if let Ok(int_value) = s.parse::<i64>() {
             return Some(Value::Number(int_value));
         }
-        // Non-integer literal: round to the nearest integer. Config fields are
-        // all integral, so this accepts "1500.0"-style values without adding a
-        // float variant to Value.
-        s.parse::<f64>()
-            .ok()
-            .filter(|f| f.is_finite())
-            .map(|f| Value::Number(f.round() as i64))
+        if !is_float {
+            // Pure integer literal that overflowed i64: reject instead of silently saturating.
+            return None;
+        }
+        // Non-integer literal: round to the nearest integer, rejecting values
+        // outside the exact i64 representable range instead of saturating.
+        let rounded = s.parse::<f64>().ok()?.round();
+        if !rounded.is_finite()
+            || rounded < i64::MIN as f64
+            || rounded >= 9_223_372_036_854_775_808.0
+        {
+            return None;
+        }
+        Some(Value::Number(rounded as i64))
     }
 
     fn parse_bool(&mut self) -> Option<Value> {
@@ -598,5 +613,14 @@ mod tests {
         // Deliberate leniency: configs written by older versions contain raw
         // control characters; they must still load.
         assert_eq!(parse("\"a\x01b\"").unwrap().as_str(), Some("a\x01b"));
+    }
+
+    #[test]
+    fn test_parse_rejects_malformed_and_overflow_numbers() {
+        assert!(parse("-.5").is_none());
+        assert!(parse("-").is_none());
+        assert!(parse("999999999999999999999999999").is_none());
+        assert!(parse("1e300").is_none());
+        assert!(parse("-1e300").is_none());
     }
 }

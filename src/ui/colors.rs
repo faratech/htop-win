@@ -597,10 +597,10 @@ impl Theme {
             // Graph
             graph_1: bl,
             graph_2: bl,
-            // Process - htop: PROCESS_TAG = ColorPair(White, Blue) = White on Blue
+            // Process - Black on White: use Blue for tag so it stays readable on White bg
             process: b,
             process_shadow: b,
-            process_tag: w,
+            process_tag: bl,
             process_megabytes: bl,
             process_gigabytes: g,
             process_basename: bl, // htop: ColorPair(Blue, White)
@@ -695,12 +695,12 @@ impl Theme {
         let lc = Color::LightCyan;
         let lb = Color::LightBlue;
         Self {
-            // Base - transparent background
-            reset_color: lc,
-            default_color: lc,
+            // Base - transparent background with Black text (readable on light terminals)
+            reset_color: Color::Black,
+            default_color: Color::Black,
             background: Color::Reset,
-            function_key: lc,
-            // Function bar - visible on both backgrounds
+            function_key: Color::Black,
+            // Function bar - visible on light backgrounds
             function_bar_bg: c,
             function_bar_fg: Color::Black,
             // Header
@@ -716,9 +716,9 @@ impl Theme {
             // Search
             search_match: y,
             failed_search: Color::Red,
-            // Meters - use light colors visible on dark bg
+            // Meters
             meter_text: lb,
-            meter_value: lc,
+            meter_value: Color::Black,
             meter_shadow: dg,
             meter_label: lb,
             meter_value_error: Color::Red,
@@ -747,9 +747,9 @@ impl Theme {
             graph_1: lc,
             graph_2: c,
             // Process - use light colors for visibility
-            process: lc,
+            process: Color::Black,
             process_shadow: dg,
-            process_tag: Color::White,
+            process_tag: Color::Blue,
             process_megabytes: lb,
             process_gigabytes: lg,
             process_basename: lg, // Green basename (KEY DIFFERENCE from BlackOnWhite)
@@ -874,9 +874,9 @@ impl Theme {
             cpu_normal: g,
             cpu_nice: c,
             cpu_system: r,
-            cpu_iowait: b,
-            cpu_irq: b,
-            cpu_softirq: b,
+            cpu_iowait: Color::DarkGray,
+            cpu_irq: Color::DarkGray,
+            cpu_softirq: Color::DarkGray,
             cpu_steal: w,
             cpu_guest: w,
             // Memory - on Blue bg
@@ -884,17 +884,17 @@ impl Theme {
             memory_buffers: c,
             memory_shared: m,
             memory_cache: y,
-            memory_compressed: b,
+            memory_compressed: Color::DarkGray,
             // Swap
             swap: r,
             swap_cache: y,
-            swap_frontswap: b,
+            swap_frontswap: Color::DarkGray,
             // Graph
             graph_1: c,
             graph_2: c,
             // Process - ColorPair(White, Blue) base
             process: w,
-            process_shadow: b,
+            process_shadow: Color::DarkGray,
             process_tag: y,
             process_megabytes: c,
             process_gigabytes: g,
@@ -1134,6 +1134,8 @@ impl Theme {
         theme.swap_frontswap = Color::White;
         theme.help_shadow = Color::White;
         theme.bar_shadow = Color::White;
+        theme.text_dim = Color::White;
+        theme.status_sleeping = Color::White;
         theme
     }
 

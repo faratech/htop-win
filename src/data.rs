@@ -39,6 +39,8 @@ fn reset_rates_after_pause(
     for breakdown in &mut metrics.cpu.core_breakdown {
         breakdown.user = 0.0;
         breakdown.system = 0.0;
+        breakdown.irq = 0.0;
+        breakdown.softirq = 0.0;
         breakdown.idle = 100.0;
     }
     if let Some(gpu) = metrics.gpu.as_mut() {
@@ -414,6 +416,21 @@ impl DataCollector {
                 last_rate = rate;
                 next_tick = Instant::now() + Duration::from_millis(rate.max(1));
             }
+            let paused_now = paused.load(Ordering::Relaxed);
+            if paused_now {
+                let wanted = ProcessEnrichmentRequirements::from_bits(
+                    enrichment_requirements.load(Ordering::Acquire),
+                );
+                if published_enrichment.contains(wanted) {
+                    // Sleep until explicitly woken (unpause, enrichment expansion,
+                    // or shutdown) instead of waking on every refresh interval.
+                    was_paused = true;
+                    let _ = wake.wait_until(Instant::now() + Duration::from_secs(3600));
+                    next_tick = Instant::now();
+                    continue;
+                }
+            }
+
             let now = Instant::now();
             if next_tick > now {
                 if wake.wait_until(next_tick) {
@@ -459,6 +476,11 @@ impl DataCollector {
                     metrics.update_processes_native(&mut processes);
                     hydrate_or_enrich(&mut processes, enrichment);
                     let duration = start.elapsed();
+                    // Clear gap-averaged rates without clearing `was_paused`, so
+                    // paused enrichment never freezes a long-gap average on screen
+                    // and resuming later still resets rates cleanly.
+                    let mut reset_flag = true;
+                    reset_rates_after_pause(&mut reset_flag, &mut metrics, &mut processes);
                     match data_tx.publish(SystemSnapshot {
                         metrics: metrics.clone(),
                         processes: std::mem::take(&mut processes),

@@ -308,13 +308,18 @@ pub fn draw_help(frame: &mut Frame, app: &mut App) {
         "  ─────────────────────────────────────────────────────────────",
         "  PROCESS ACTIONS",
         "  ─────────────────────────────────────────────────────────────",
-        "    Enter              Show process details (PID, memory, I/O, GPU)",
-        "    e, E               Toggle Windows Efficiency Mode (EcoQoS)",
+        "    Enter              Show details (or toggle expand/collapse in tree)",
+        "    Left / Right       Scroll wide command lines horizontally",
+        "    e                  Show process environment variables",
+        "    E                  Toggle Windows Efficiency Mode (EcoQoS)",
+        "    F9 (S / R)         Kill / Suspend / Resume selected or tagged",
         "    o, O               Open file location in Windows Explorer",
         "    y                  Copy executable path to clipboard",
         "    Y                  Copy PID to clipboard",
         "    w                  Wrap executable path",
         "    a                  Set CPU affinity",
+        "    i                  Toggle Irix / Solaris CPU% mode",
+        "    h, ?               Show this help screen",
         "    Z                  Pause/resume process list updates",
         "",
         "  ─────────────────────────────────────────────────────────────",
@@ -395,8 +400,8 @@ pub fn draw_search(frame: &mut Frame, app: &mut App) {
     };
     let area = centered_rect_fixed(50, 3, frame.area());
     let theme = app.theme.clone();
-    let (visible_buffer, cursor_width) =
-        input_window(&buffer, cursor, area.width.saturating_sub(3) as usize);
+    let max_input_width = area.width.saturating_sub(4) as usize;
+    let (visible_buffer, cursor_width) = input_window(&buffer, cursor, max_input_width);
 
     let input = Paragraph::new(format!("/{}", visible_buffer))
         .block(
@@ -410,8 +415,11 @@ pub fn draw_search(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Clear, area);
     frame.render_widget(input, area);
 
-    let cursor_x = area.x + 2 + cursor_width.min(area.width.saturating_sub(3) as usize) as u16;
-    frame.set_cursor_position((cursor_x, area.y + 1));
+    if area.width >= 4 && area.height >= 3 {
+        let max_x = area.right().saturating_sub(2);
+        let cursor_x = (area.x + 2 + cursor_width as u16).min(max_x);
+        frame.set_cursor_position((cursor_x, area.y + 1));
+    }
     cache_dialog_geometry(app, area);
 }
 
@@ -423,8 +431,8 @@ pub fn draw_filter(frame: &mut Frame, app: &mut App) {
     };
     let area = centered_rect_fixed(50, 3, frame.area());
     let theme = &app.theme;
-    let (visible_buffer, cursor_width) =
-        input_window(&buffer, cursor, area.width.saturating_sub(10) as usize);
+    let max_input_width = area.width.saturating_sub(11) as usize;
+    let (visible_buffer, cursor_width) = input_window(&buffer, cursor, max_input_width);
 
     let input = Paragraph::new(format!("Filter: {}", visible_buffer))
         .block(
@@ -438,8 +446,11 @@ pub fn draw_filter(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Clear, area);
     frame.render_widget(input, area);
 
-    let cursor_x = area.x + 9 + cursor_width.min(area.width.saturating_sub(10) as usize) as u16;
-    frame.set_cursor_position((cursor_x, area.y + 1));
+    if area.width >= 11 && area.height >= 3 {
+        let max_x = area.right().saturating_sub(2);
+        let cursor_x = (area.x + 9 + cursor_width as u16).min(max_x);
+        frame.set_cursor_position((cursor_x, area.y + 1));
+    }
     cache_dialog_geometry(app, area);
 }
 
@@ -529,7 +540,7 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
     let extra_height = tagged_count.min(8) as u16; // Show up to 8 tagged processes
     let height = base_height + extra_height;
 
-    let area = centered_rect_fixed(55, height, frame.area());
+    let area = centered_rect_fixed(59, height, frame.area());
     let theme = &app.theme;
 
     // Build content lines
@@ -587,10 +598,11 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
             Span::styled("Name: ", Style::default().fg(theme.text_dim)),
             Span::styled(name.clone(), Style::default().fg(theme.text)),
         ]));
+        let cmd_max = (area.width.saturating_sub(10) as usize).max(12);
         lines.push(Line::from(vec![
             Span::styled("Cmd:  ", Style::default().fg(theme.text_dim)),
             Span::styled(
-                truncate_str(command, 42),
+                truncate_str(command, cmd_max),
                 Style::default().fg(theme.text_dim),
             ),
         ]));
@@ -598,13 +610,14 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled("[Y/Enter/Click]", Style::default().fg(theme.meter_value_ok)),
-        Span::raw(" Yes  "),
-        Span::styled(
-            "[N/Esc/Right-click]",
-            Style::default().fg(theme.failed_read),
-        ),
-        Span::raw(" No"),
+        Span::styled("[Y/Enter]", Style::default().fg(theme.meter_value_ok)),
+        Span::raw(" Kill  "),
+        Span::styled("[S]", Style::default().fg(theme.meter_value_warn)),
+        Span::raw(" Suspend  "),
+        Span::styled("[R]", Style::default().fg(theme.meter_label)),
+        Span::raw(" Resume  "),
+        Span::styled("[N/Esc]", Style::default().fg(theme.failed_read)),
+        Span::raw(" Cancel"),
     ]));
 
     let dialog = Paragraph::new(lines)
@@ -812,6 +825,8 @@ fn setup_item_value(item: SetupItem, app: &App) -> String {
         SetupItem::HighlightBasename => bool_to_str(app.config.highlight_basename),
         SetupItem::HighlightNewProcesses => bool_to_str(app.config.highlight_new_processes),
         SetupItem::HighlightLargeNumbers => bool_to_str(app.config.highlight_large_numbers),
+        SetupItem::IrixMode => bool_to_str(app.config.irix_mode),
+        SetupItem::CountCpusFromOne => bool_to_str(app.config.count_cpus_from_one),
         SetupItem::TreeView => bool_to_str(app.tree_view),
         SetupItem::ConfirmKill => bool_to_str(app.config.confirm_kill),
         SetupItem::ColorScheme => app.config.color_scheme.name().to_string(),
@@ -1017,7 +1032,11 @@ pub fn draw_error(frame: &mut Frame, app: &mut App, error: &str) {
         .border_style(style)
         .style(style);
     let inner = block.inner(area);
-    let visible = inner.height.saturating_sub(1) as usize;
+    let visible = if inner.height <= 1 {
+        inner.height as usize
+    } else {
+        (inner.height - 1) as usize
+    };
     app.error_visible_rows = visible;
     app.error_scroll = app
         .error_scroll
@@ -1388,7 +1407,7 @@ pub fn draw_affinity(frame: &mut Frame, app: &mut App) {
     items.push(ListItem::new(Line::from("")));
 
     for cpu_idx in 0..cpu_count {
-        let is_set = (mask & (1u64 << cpu_idx)) != 0;
+        let is_set = cpu_idx < 64 && (mask & (1u64 << cpu_idx)) != 0;
         let checkbox = if is_set { "[✓]" } else { "[ ]" };
         let style = if cpu_idx == selected {
             selected_style(theme)
