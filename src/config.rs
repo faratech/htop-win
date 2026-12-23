@@ -61,6 +61,8 @@ pub struct Config {
     pub tree_view_default: bool,
     /// Color scheme
     pub color_scheme: ColorScheme,
+    /// Tag of the language chosen in F2 (`en`, `zh-Hans`); None until then.
+    pub language: Option<String>,
 
     // Process display options
     /// Show kernel/system threads
@@ -142,6 +144,7 @@ impl Default for Config {
             refresh_rate_ms: 1500, // htop default: 15 tenths of a second
             tree_view_default: false,
             color_scheme: ColorScheme::Default,
+            language: None,
 
             show_kernel_threads: true,
             show_user_threads: true,
@@ -201,10 +204,31 @@ impl Default for Config {
     }
 }
 
+/// Write a file through a sibling temp file and a rename, so an interrupted
+/// write cannot leave it truncated. Creates the folder if needed.
+pub(crate) fn write_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if fs::write(&tmp_path, content).is_ok() {
+        if fs::rename(&tmp_path, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    fs::write(path, content)
+}
+
 impl Config {
-    /// Get the config file path
+    /// The folder holding everything htop-win stores for this user.
     #[cfg(windows)]
-    pub fn config_path() -> Option<PathBuf> {
+    pub fn data_dir() -> Option<PathBuf> {
         // %APPDATA% is set system-wide for interactive sessions and is what
         // SHGetKnownFolderPath(FOLDERID_RoamingAppData) resolves to; using the
         // env var directly keeps the Shell/COM API surface out of the binary.
@@ -212,20 +236,26 @@ impl Config {
         if appdata.is_empty() {
             return None;
         }
-        Some(
-            PathBuf::from(appdata)
-                .join("htop-win")
-                .join("config")
-                .join("config.json"),
-        )
+        Some(PathBuf::from(appdata).join("htop-win"))
+    }
+
+    /// Get the config file path
+    #[cfg(windows)]
+    pub fn config_path() -> Option<PathBuf> {
+        Some(Self::data_dir()?.join("config").join("config.json"))
     }
 
     #[cfg(not(windows))]
     pub fn config_path() -> Option<PathBuf> {
+        Some(Self::data_dir()?.join("config.json"))
+    }
+
+    #[cfg(not(windows))]
+    pub fn data_dir() -> Option<PathBuf> {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .map(|base| base.join("htop-win").join("config.json"))
+            .map(|base| base.join("htop-win"))
     }
 
     /// Load configuration from file, or return defaults
@@ -300,27 +330,8 @@ impl Config {
     }
 
     fn save_to_path(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let content = json::to_string_pretty(&self.to_json());
-        // Atomic write via sibling temp file + rename so an interrupted write
-        // cannot leave a truncated or corrupted config.json behind.
-        let tmp_name = format!(
-            ".{}.{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config.json"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        if fs::write(&tmp_path, &content).is_ok() {
-            if fs::rename(&tmp_path, path).is_ok() {
-                return Ok(());
-            }
-            let _ = fs::remove_file(&tmp_path);
-        }
-        fs::write(path, content)?;
+        write_file(path, content.as_bytes())?;
         Ok(())
     }
 
@@ -406,6 +417,10 @@ impl Config {
                 "color_scheme",
                 defaults.color_scheme.as_str(),
             )),
+            language: match get_str("language", "") {
+                s if s.is_empty() => None,
+                s => Some(s),
+            },
 
             show_kernel_threads: get_bool("show_kernel_threads", defaults.show_kernel_threads),
             show_user_threads: get_bool("show_user_threads", defaults.show_user_threads),
@@ -486,6 +501,9 @@ impl Config {
             "color_scheme".to_string(),
             Value::String(self.color_scheme.as_str().to_string()),
         );
+        if let Some(language) = &self.language {
+            map.insert("language".to_string(), Value::String(language.clone()));
+        }
 
         map.insert(
             "show_kernel_threads".to_string(),

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use super::text_pool::{pooled_fmt, pooled_str, pooled_string, recycle_spans, recycle_vec};
 use crate::app::{App, UIElement, UIRegion};
 use crate::config::MeterMode;
+use crate::i18n::fill;
 use crate::numfmt::{push_round0, push_tenths};
 use crate::system::push_bytes;
 
@@ -1158,7 +1159,7 @@ fn draw_tasks_info(slots: &mut Slots, app: &App, area: Rect) {
         area,
         [
             Span::styled(
-                "Tasks: ",
+                pooled_fmt(format_args!("{} ", app.tr.meter_tasks)),
                 Style::default()
                     .fg(theme.meter_label)
                     .add_modifier(Modifier::BOLD),
@@ -1172,9 +1173,15 @@ fn draw_tasks_info(slots: &mut Slots, app: &App, area: Rect) {
                 pooled_fmt(format_args!("{}", metrics.threads_total)),
                 value_style,
             ),
-            Span::styled(" thr; ", Style::default().fg(theme.text)),
             Span::styled(
-                pooled_fmt(format_args!("{} running", metrics.tasks_running)),
+                pooled_fmt(format_args!(" {}; ", app.tr.meter_threads)),
+                Style::default().fg(theme.text),
+            ),
+            Span::styled(
+                pooled_fmt(format_args!(
+                    "{}",
+                    fill(app.tr.meter_running, &[&metrics.tasks_running])
+                )),
                 Style::default()
                     .fg(theme.tasks_running)
                     .add_modifier(Modifier::BOLD),
@@ -1196,13 +1203,20 @@ fn draw_uptime_info(slots: &mut Slots, app: &App, area: Rect) {
 
     // htop format: "Uptime: D day(s), HH:MM:SS"
     let uptime_str = if days > 0 {
-        let day_word = if days == 1 { "day" } else { "days" };
+        let template = if days == 1 {
+            app.tr.meter_uptime_day
+        } else {
+            app.tr.meter_uptime_days
+        };
         pooled_fmt(format_args!(
-            "{} {}, {:02}:{:02}:{:02}",
-            days, day_word, hours, mins, secs
+            "{}",
+            fill(
+                template,
+                &[&days, &format_args!("{hours:02}:{mins:02}:{secs:02}")]
+            )
         ))
     } else {
-        pooled_fmt(format_args!("{:02}:{:02}:{:02}", hours, mins, secs))
+        pooled_fmt(format_args!("{hours:02}:{mins:02}:{secs:02}"))
     };
 
     // Calculate overall CPU percentage
@@ -1224,7 +1238,10 @@ fn draw_uptime_info(slots: &mut Slots, app: &App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled("Uptime: ", label_style),
+            Span::styled(
+                pooled_fmt(format_args!("{} ", app.tr.meter_uptime)),
+                label_style,
+            ),
             Span::styled(
                 uptime_str,
                 Style::default()
@@ -1335,7 +1352,10 @@ fn draw_battery_info(slots: &mut Slots, app: &App, area: Rect) {
         slots.line(
             area,
             [
-                Span::styled("Host: ", label_style),
+                Span::styled(
+                    pooled_fmt(format_args!("{} ", app.tr.meter_host)),
+                    label_style,
+                ),
                 Span::styled(
                     pooled_str(&metrics.hostname),
                     Style::default()

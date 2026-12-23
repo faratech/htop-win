@@ -3,6 +3,7 @@ use crossterm::event::{
 };
 
 use crate::app::{App, DialogState, SetupEntry, SetupItem, SortColumn};
+use crate::i18n::LANGUAGES;
 
 /// Handle scroll keys for dialogs. Returns true if the key was handled.
 /// Content length isn't known here; offsets are clamped at render time
@@ -125,6 +126,7 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> bool {
         DialogState::ProcessInfo { .. } => handle_process_info_keys(app, key),
         DialogState::UserSelect { .. } => handle_user_select_keys(app, key),
         DialogState::Environment { .. } => handle_environment_keys(app, key),
+        DialogState::Language { .. } => handle_language_keys(app, key),
         DialogState::ColorScheme { .. } => handle_color_scheme_keys(app, key),
         DialogState::GpuSelect { .. } => handle_gpu_select_keys(app, key),
         DialogState::CommandWrap { .. } => handle_command_wrap_keys(app, key),
@@ -852,6 +854,9 @@ fn handle_setup_keys(app: &mut App, key: KeyEvent) -> bool {
                     app.config.confirm_kill = !app.config.confirm_kill;
                     app.mark_config_dirty();
                 }
+                SetupItem::Language => {
+                    app.enter_language_mode();
+                }
                 SetupItem::ColorScheme => {
                     let schemes = ColorScheme::all();
                     let index = schemes
@@ -1106,6 +1111,29 @@ fn handle_environment_keys(app: &mut App, key: KeyEvent) -> bool {
             if let DialogState::Environment { ref mut scroll, .. } = app.dialog {
                 handle_scroll_keys(scroll, key.code);
             }
+        }
+    }
+    false
+}
+
+fn handle_language_keys(app: &mut App, key: KeyEvent) -> bool {
+    let DialogState::Language { index, .. } = &mut app.dialog else {
+        return false;
+    };
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => {
+            let choice = LANGUAGES.get(*index);
+            app.dialog = DialogState::Setup {
+                selected: SetupItem::Language.index(),
+            };
+            if key.code == KeyCode::Enter
+                && let Some(language) = choice
+            {
+                app.choose_language(language);
+            }
+        }
+        other => {
+            handle_list_nav(index, LANGUAGES.len(), other);
         }
     }
     false
@@ -1457,6 +1485,7 @@ fn dialog_nav_len(app: &App) -> usize {
         DialogState::Setup { .. } => SetupEntry::ALL.len(),
         DialogState::Priority { .. } => crate::app::WindowsPriorityClass::all().len(),
         DialogState::UserSelect { users, .. } => users.len() + 1,
+        DialogState::Language { .. } => LANGUAGES.len(),
         DialogState::ColorScheme { .. } => crate::ui::colors::ColorScheme::all().len(),
         DialogState::GpuSelect { names, .. } => names.len() + 1, // +1 for Auto
         DialogState::Affinity { .. } => app.system_metrics.cpu.core_usage.len().min(64),
@@ -1470,6 +1499,7 @@ fn dialog_selection_mut(dialog: &mut DialogState) -> Option<&mut usize> {
     match dialog {
         DialogState::SortSelect { index }
         | DialogState::ColorScheme { index }
+        | DialogState::Language { index, .. }
         | DialogState::ColumnConfig { index }
         | DialogState::GpuSelect { index, .. }
         | DialogState::UserSelect { index, .. } => Some(index),

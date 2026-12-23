@@ -4,9 +4,10 @@ use crate::terminal::{
 };
 
 use crate::app::{App, DialogState, SetupEntry, SetupItem, SortColumn};
+use crate::i18n::{LANGUAGES, Strings, fill};
 use crate::system::format_bytes;
 use crate::ui::colors::ColorScheme;
-use crate::ui::{centered_rect, centered_rect_fixed};
+use crate::ui::{centered_rect, centered_rect_fixed, pad_cells};
 
 use crate::ui::colors::Theme;
 
@@ -249,6 +250,166 @@ fn render_list_dialog(
     app.dialog_scroll_rows = scroll_height.min(scrollable_len);
 }
 
+/// One entry of the help screen.
+enum Help {
+    Section(&'static str),
+    /// Key or gesture, and what it does.
+    Row(&'static str, &'static str),
+    /// Free text; lines after the first are indented further.
+    Note(&'static str),
+}
+
+/// The help screen's content. Key names are the same in every language.
+fn help_entries(tr: &Strings) -> [Help; 92] {
+    use Help::{Note, Row, Section};
+    [
+        Section(tr.help_navigation),
+        Row("Tab", tr.help_next_tab),
+        Row("Shift+Tab", tr.help_previous_tab),
+        Row("Up/Down, j/k", tr.help_move),
+        Row("Left/Right", tr.help_focus),
+        Row("Enter", tr.help_activate),
+        Row("PgUp/PgDown", tr.help_page),
+        Row("Home/End, g/G", tr.help_first_last),
+        Row("0-9", tr.help_pid_digits),
+        Section(tr.help_function_keys),
+        Row("F1, ?", tr.help_f1),
+        Row("F2, S", tr.help_f2),
+        Row("F3, /", tr.help_f3),
+        Row("F4, \\", tr.help_f4),
+        Row("F5, t", tr.help_f5),
+        Row("F6, >, ., <, ,", tr.help_f6),
+        Row("F7, ]", tr.help_f7),
+        Row("F8, [", tr.help_f8),
+        Row("F9", tr.help_f9),
+        Row("F10, q, Q", tr.help_quit),
+        Section(tr.help_tagging),
+        Row("Space", tr.help_tag),
+        Row("c", tr.help_tag_children),
+        Row("Ctrl+T", tr.help_tag_name),
+        Row("Ctrl+A", tr.help_tag_visible),
+        Row("U", tr.help_untag),
+        Row("u", tr.help_user_filter),
+        Row("F", tr.help_follow),
+        Note(tr.help_tag_note),
+        Section(tr.help_tree),
+        Row("+, =", tr.help_expand),
+        Row("-", tr.help_collapse),
+        Row("*", tr.help_expand_all),
+        Row("Backspace", tr.help_collapse_parent),
+        Row(tr.mouse_double_click, tr.help_tag_branch),
+        Section(tr.help_search_sort),
+        Row("n", tr.help_find_next),
+        Row("Shift+F3", tr.help_find_previous),
+        Row("Esc", tr.help_clear_search),
+        Row("N", tr.help_sort_pid),
+        Row("P", tr.help_sort_cpu),
+        Row("M", tr.help_sort_memory),
+        Row("T", tr.help_sort_time),
+        Row("I", tr.help_sort_reverse),
+        Section(tr.help_actions),
+        Row("Enter", tr.help_details),
+        Row("Left / Right", tr.help_scroll_command),
+        Row("e", tr.help_environment),
+        Row("E", tr.help_efficiency),
+        Row("F9 (S / R)", tr.help_kill_suspend),
+        Row("o, O", tr.help_open_location),
+        Row("y", tr.help_copy_path),
+        Row("Y", tr.help_copy_pid),
+        Row("w", tr.help_wrap_path),
+        Row("a", tr.help_affinity),
+        Row("i", tr.help_irix),
+        Row("h, ?", tr.help_show_help),
+        Row("Z", tr.help_pause),
+        Section(tr.help_display),
+        Row("#", tr.help_toggle_header),
+        Row("p", tr.help_toggle_path),
+        Row("K", tr.help_kernel_threads),
+        Row("H", tr.help_user_threads),
+        Row("Ctrl+L", tr.help_redraw),
+        Note(tr.help_gpu_note),
+        Section(tr.help_mouse),
+        Row(tr.mouse_click_process, tr.help_click_process),
+        Row(tr.mouse_double_click, tr.help_double_click),
+        Row(tr.mouse_right_click, tr.help_right_click),
+        Row(tr.mouse_middle_click, tr.help_middle_click),
+        Row(tr.mouse_click_header, tr.help_click_header),
+        Row(tr.mouse_click_meter, tr.help_click_meter),
+        Row(tr.mouse_click_key, tr.help_click_key),
+        Row(tr.mouse_scroll, tr.help_mouse_scroll),
+        Row(tr.mouse_click_row, tr.help_click_row),
+        Row(tr.mouse_click_outside, tr.help_click_outside),
+        Section(tr.help_command_line),
+        Row("-d, --delay MS", tr.help_opt_delay),
+        Row("-u, --user USER", tr.help_opt_user),
+        Row("-t, --tree", tr.help_opt_tree),
+        Row("-s, --sort COLUMN", tr.help_opt_sort),
+        Row("-p, --pid PID,...", tr.help_opt_pid),
+        Row("-F, --filter STR", tr.help_opt_filter),
+        Row("-n, --max-iterations N", tr.help_opt_iterations),
+        Row("--no-mouse", tr.help_opt_no_mouse),
+        Row("--no-color", tr.help_opt_no_color),
+        Row("--no-meters", tr.help_opt_no_meters),
+        Row("--readonly", tr.help_opt_readonly),
+        Section(tr.help_general),
+        Row("Ctrl+C", tr.help_quit),
+        Row("Esc", tr.help_escape),
+        Note(""),
+    ]
+}
+
+fn help_lines(tr: &'static Strings) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthStr;
+
+    let rule = format!("  {}", "─".repeat(61));
+    let mut lines: Vec<Line> = vec![
+        Line::from(""),
+        Line::from(format!("  {}", tr.help_intro)),
+        Line::from(""),
+    ];
+    for (index, entry) in help_entries(tr).into_iter().enumerate() {
+        match entry {
+            Help::Section(title) => {
+                if index > 0 {
+                    lines.push(Line::from(""));
+                }
+                lines.push(Line::from(rule.clone()));
+                lines.push(Line::from(format!("  {title}")));
+                lines.push(Line::from(rule.clone()));
+            }
+            Help::Row(keys, text) => {
+                let keys = pad_cells(keys, 19.max(keys.width() + 2));
+                lines.push(Line::from(format!("    {keys}{text}")));
+            }
+            Help::Note(text) => {
+                for (index, text) in text.lines().enumerate() {
+                    let indent = if index == 0 { "    " } else { "          " };
+                    lines.push(Line::from(format!("{indent}{text}")));
+                }
+            }
+        }
+    }
+    lines.extend([
+        Line::from(""),
+        Line::from(format!("  {}", tr.help_scroll)),
+        Line::from(format!("  {}", tr.help_close)),
+        Line::from(""),
+    ]);
+    lines
+}
+
+/// Width that fits `lines` inside a bordered dialog, but at least `min`
+/// (`centered_rect_fixed` caps it to the screen).
+fn dialog_width(min: u16, lines: &[Line]) -> u16 {
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0);
+    min.max(u16::try_from(widest + 2).unwrap_or(u16::MAX))
+}
+
+/// A dialog title with its surrounding spaces.
+fn title(text: &str) -> String {
+    format!(" {text} ")
+}
+
 /// Draw help dialog
 pub fn draw_help(frame: &mut Frame, app: &mut App) {
     let DialogState::Help { scroll } = &mut app.dialog else {
@@ -257,142 +418,9 @@ pub fn draw_help(frame: &mut Frame, app: &mut App) {
     let area = centered_rect(80, 80, frame.area());
     let theme = app.theme.clone();
 
-    let help_text = vec![
-        "",
-        "  htop-win - Interactive Process Viewer for Windows",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  NAVIGATION",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Tab                Switch to next screen tab (Main / I/O)",
-        "    Shift+Tab          Switch to previous screen tab",
-        "    Up/Down, j/k       Move selection up/down",
-        "    Left/Right         Navigate within focused region",
-        "    Enter              Activate focused element",
-        "    PgUp/PgDown        Page up/down",
-        "    Home/End, g/G      Go to first/last process",
-        "    0-9                Incremental PID search",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  FUNCTION KEYS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    F1, ?              Show this help",
-        "    F2, S              Setup menu (settings, color schemes)",
-        "    F3, /              Search processes (live search)",
-        "    F4, \\              Filter processes (hide non-matching)",
-        "    F5, t              Toggle tree view",
-        "    F6, >, ., <, ,     Select sort column",
-        "    F7, ]              Raise priority (dialog, Enter to apply)",
-        "    F8, [              Lower priority (dialog, Enter to apply)",
-        "    F9                 Force terminate selected/tagged process(es)",
-        "    F10, q, Q          Quit",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  TAGGING & SELECTION",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Space              Tag/untag process and move down",
-        "    c                  Tag process with all its children",
-        "    Ctrl+T             Tag all processes with same name",
-        "    Ctrl+A             Toggle tag on all visible processes",
-        "    U                  Untag all processes",
-        "    u                  Filter by user (show user list)",
-        "    F                  Toggle follow mode (track selected PID)",
-        "    Note: Tagged processes show a yellow ● indicator and are",
-        "          force terminated together with F9. Count in status bar.",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  TREE VIEW (when enabled with F5)",
-        "  ─────────────────────────────────────────────────────────────",
-        "    +, =               Expand selected tree node",
-        "    -                  Collapse selected tree node",
-        "    *                  Toggle expand/collapse all nodes",
-        "    Backspace          Collapse to parent",
-        "    Double-click       Toggle tag for entire branch (parent + children)",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  SEARCH & SORT",
-        "  ─────────────────────────────────────────────────────────────",
-        "    n                  Find next search match",
-        "    Shift+F3           Find previous search match",
-        "    Esc                Clear search highlight",
-        "    N                  Sort by PID",
-        "    P                  Sort by CPU%",
-        "    M                  Sort by Memory%",
-        "    T                  Sort by Time",
-        "    I                  Reverse sort order",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  PROCESS ACTIONS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Enter              Show details (or toggle expand/collapse in tree)",
-        "    Left / Right       Scroll wide command lines horizontally",
-        "    e                  Show process environment variables",
-        "    E                  Toggle Windows Efficiency Mode (EcoQoS)",
-        "    F9 (S / R)         Kill / Suspend / Resume selected or tagged",
-        "    o, O               Open file location in Windows Explorer",
-        "    y                  Copy executable path to clipboard",
-        "    Y                  Copy PID to clipboard",
-        "    w                  Wrap executable path",
-        "    a                  Set CPU affinity",
-        "    i                  Toggle Irix / Solaris CPU% mode",
-        "    h, ?               Show this help screen",
-        "    Z                  Pause/resume process list updates",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  DISPLAY OPTIONS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    #                  Toggle header meters visibility",
-        "    p                  Toggle program path display",
-        "    K                  Toggle kernel threads visibility",
-        "    H                  Toggle user threads visibility",
-        "    Ctrl+L             Redraw/refresh screen",
-        "    Note: On machines with a GPU or NPU, GPU and NPU meters appear",
-        "          in the header; GPU% / GPU-MEM and NPU% / NPU-MEM process",
-        "          columns can be enabled via F2 > Configure columns.",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  MOUSE",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Click process      Select process",
-        "    Double-click       Open process details (or tag branch in tree mode)",
-        "    Right-click        Tag/untag process (for batch termination)",
-        "    Middle-click       Open force-terminate dialog for process",
-        "    Click header       Sort by column",
-        "    Click meter        Cycle meter mode (Bar/Text/Graph)",
-        "    Click F-key        Trigger function key action",
-        "    Scroll             Scroll process list (or dialog content)",
-        "    Click dialog row   Select item (double-click to activate)",
-        "    Click outside      Close dialog",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  COMMAND LINE OPTIONS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    -d, --delay MS     Refresh rate in milliseconds",
-        "    -u, --user USER    Filter by user",
-        "    -t, --tree         Start in tree view",
-        "    -s, --sort COLUMN  Initial sort column",
-        "    -p, --pid PID,...  Show only specific PIDs",
-        "    -F, --filter STR   Initial filter string",
-        "    -n, --max-iterations N  Exit after N updates",
-        "    --no-mouse         Disable mouse support",
-        "    --no-color         Monochrome mode",
-        "    --no-meters        Hide header meters",
-        "    --readonly         Disable process mutation operations",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  GENERAL",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Ctrl+C             Quit",
-        "    Esc                Close dialog / cancel operation",
-        "",
-        "  Use Up/Down or PgUp/PgDown to scroll this help.",
-        "  Press Esc or q to close.",
-        "",
-    ];
-
-    let lines: Vec<Line> = help_text.into_iter().map(Line::from).collect();
+    let lines = help_lines(app.tr);
     let block = Block::default()
-        .title(" Help ")
+        .title(title(app.tr.title_help))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -422,7 +450,7 @@ pub fn draw_search(frame: &mut Frame, app: &mut App) {
     let input = Paragraph::new(format!("/{}", visible_buffer))
         .block(
             Block::default()
-                .title(" Search ")
+                .title(title(app.tr.title_search))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.border)),
         )
@@ -447,13 +475,16 @@ pub fn draw_filter(frame: &mut Frame, app: &mut App) {
     };
     let area = centered_rect_fixed(50, 3, frame.area());
     let theme = &app.theme;
-    let max_input_width = area.width.saturating_sub(11) as usize;
+    let label = format!("{} ", app.tr.label_filter);
+    // Border, label, input, border, and a cell for the cursor at the end.
+    let label_width = unicode_width::UnicodeWidthStr::width(label.as_str()).min(40) as u16;
+    let max_input_width = area.width.saturating_sub(label_width + 3) as usize;
     let (visible_buffer, cursor_width) = input_window(&buffer, cursor, max_input_width);
 
-    let input = Paragraph::new(format!("Filter: {}", visible_buffer))
+    let input = Paragraph::new(format!("{label}{visible_buffer}"))
         .block(
             Block::default()
-                .title(" Filter ")
+                .title(title(app.tr.title_filter))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.border)),
         )
@@ -462,9 +493,9 @@ pub fn draw_filter(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Clear, area);
     frame.render_widget(input, area);
 
-    if area.width >= 11 && area.height >= 3 {
+    if area.width >= label_width + 3 && area.height >= 3 {
         let max_x = area.right().saturating_sub(2);
-        let cursor_x = (area.x + 9 + cursor_width as u16).min(max_x);
+        let cursor_x = (area.x + 1 + label_width + cursor_width as u16).min(max_x);
         frame.set_cursor_position((cursor_x, area.y + 1));
     }
     cache_dialog_geometry(app, area);
@@ -535,13 +566,48 @@ pub fn draw_sort_select(frame: &mut Frame, app: &mut App) {
         .collect();
 
     let block = Block::default()
-        .title(" Sort by ")
+        .title(title(app.tr.title_sort))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
 
     let style = Style::default().fg(theme.text).bg(theme.background);
     render_list_dialog(frame, app, area, block, style, items, index, 0, 0);
+}
+
+/// The kill dialog's row labels, padded to a common width.
+fn kill_labels(tr: &Strings) -> [String; 3] {
+    use unicode_width::UnicodeWidthStr;
+    let labels = [tr.kill_pid, tr.kill_name, tr.kill_command];
+    let width = labels.iter().map(|label| label.width()).max().unwrap_or(0) + 1;
+    labels.map(|label| pad_cells(label, width))
+}
+
+/// The kill dialog's action line. The keys are the same in every language.
+fn kill_hint(tr: &Strings, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("[Y/Enter]", Style::default().fg(theme.meter_value_ok)),
+        Span::raw(format!(" {}  ", tr.action_kill)),
+        Span::styled("[S]", Style::default().fg(theme.meter_value_warn)),
+        Span::raw(format!(" {}  ", tr.action_suspend)),
+        Span::styled("[R]", Style::default().fg(theme.meter_label)),
+        Span::raw(format!(" {}  ", tr.action_resume)),
+        Span::styled("[N/Esc]", Style::default().fg(theme.failed_read)),
+        Span::raw(format!(" {}", tr.action_cancel)),
+    ])
+}
+
+/// Wide enough that no question or action is cut off, whatever the language.
+fn kill_dialog_width(tr: &Strings) -> u16 {
+    let theme = ColorScheme::default().theme();
+    dialog_width(
+        59,
+        &[
+            Line::from(tr.kill_ask_one),
+            Line::from(fill(tr.kill_ask_many, &[&9999]).to_string()),
+            kill_hint(tr, &theme),
+        ],
+    )
 }
 
 /// Draw kill confirmation dialog
@@ -556,8 +622,9 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
     let extra_height = tagged_count.min(8) as u16; // Show up to 8 tagged processes
     let height = base_height + extra_height;
 
-    let area = centered_rect_fixed(59, height, frame.area());
     let theme = &app.theme;
+    let tr = app.tr;
+    let kill_width = kill_dialog_width(tr);
 
     // Build content lines
     let mut lines: Vec<Line> = Vec::new();
@@ -565,7 +632,7 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
     if tagged_count > 0 {
         // Multiple processes - show list
         lines.push(Line::from(Span::styled(
-            format!("Force terminate {} tagged processes?", tagged_count),
+            fill(tr.kill_ask_many, &[&tagged_count]).to_string(),
             Style::default()
                 .fg(theme.failed_read)
                 .add_modifier(Modifier::BOLD),
@@ -576,7 +643,7 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
         for (shown, target) in request.targets().iter().enumerate() {
             if shown >= 8 {
                 lines.push(Line::from(Span::styled(
-                    format!("  ... and {} more", tagged_count - 8),
+                    format!("  {}", fill(tr.kill_more, &[&(tagged_count - 8)])),
                     Style::default().fg(theme.text_dim),
                 )));
                 break;
@@ -596,27 +663,29 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
         };
         let (pid, name, command) = (target.identity.pid, &target.name, &target.command);
         lines.push(Line::from(Span::styled(
-            "Force terminate this process?",
+            tr.kill_ask_one,
             Style::default()
                 .fg(theme.failed_read)
                 .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(""));
 
+        let labels = kill_labels(tr);
         lines.push(Line::from(vec![
-            Span::styled("PID:  ", Style::default().fg(theme.text_dim)),
+            Span::styled(labels[0].clone(), Style::default().fg(theme.text_dim)),
             Span::styled(
                 format!("{}", pid),
                 Style::default().fg(theme.meter_value_warn),
             ),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("Name: ", Style::default().fg(theme.text_dim)),
+            Span::styled(labels[1].clone(), Style::default().fg(theme.text_dim)),
             Span::styled(name.clone(), Style::default().fg(theme.text)),
         ]));
-        let cmd_max = (area.width.saturating_sub(10) as usize).max(12);
+        let area_width = kill_width.min(frame.area().width);
+        let cmd_max = (area_width.saturating_sub(10) as usize).max(12);
         lines.push(Line::from(vec![
-            Span::styled("Cmd:  ", Style::default().fg(theme.text_dim)),
+            Span::styled(labels[2].clone(), Style::default().fg(theme.text_dim)),
             Span::styled(
                 truncate_str(command, cmd_max),
                 Style::default().fg(theme.text_dim),
@@ -625,21 +694,13 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
     }
 
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("[Y/Enter]", Style::default().fg(theme.meter_value_ok)),
-        Span::raw(" Kill  "),
-        Span::styled("[S]", Style::default().fg(theme.meter_value_warn)),
-        Span::raw(" Suspend  "),
-        Span::styled("[R]", Style::default().fg(theme.meter_label)),
-        Span::raw(" Resume  "),
-        Span::styled("[N/Esc]", Style::default().fg(theme.failed_read)),
-        Span::raw(" Cancel"),
-    ]));
+    lines.push(kill_hint(tr, theme));
 
+    let area = centered_rect_fixed(kill_width, height, frame.area());
     let dialog = Paragraph::new(lines)
         .block(
             Block::default()
-                .title(" Force Terminate Process ")
+                .title(title(tr.title_kill))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.failed_read))
                 .style(Style::default().bg(theme.background)),
@@ -653,34 +714,35 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
 
 /// Draw reset settings confirmation dialog
 pub fn draw_confirm_reset(frame: &mut Frame, app: &mut App) {
-    let area = centered_rect_fixed(52, 8, frame.area());
     let theme = &app.theme;
+    let tr = app.tr;
 
     let lines = vec![
         Line::from(Span::styled(
-            "Reset all settings to default values?",
+            tr.reset_ask,
             Style::default()
                 .fg(theme.failed_read)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "This will restore default colors, columns, and meters.",
+            tr.reset_note,
             Style::default().fg(theme.text_dim),
         )),
         Line::from(""),
         Line::from(vec![
             Span::styled("[Y/Enter]", Style::default().fg(theme.meter_value_ok)),
-            Span::raw(" Yes, reset  "),
+            Span::raw(format!(" {}  ", tr.action_reset)),
             Span::styled("[N/Esc]", Style::default().fg(theme.failed_read)),
-            Span::raw(" Cancel"),
+            Span::raw(format!(" {}", tr.action_cancel)),
         ]),
     ];
+    let area = centered_rect_fixed(dialog_width(52, &lines), 8, frame.area());
 
     let dialog = Paragraph::new(lines)
         .block(
             Block::default()
-                .title(" Reset Settings ")
+                .title(title(tr.title_reset))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.failed_read))
                 .style(Style::default().bg(theme.background)),
@@ -708,9 +770,9 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
     let class_index = *class_index;
     let identity = *identity;
     let pid = identity.pid;
-    let process_info = format!("PID: {} - {}", pid, name);
+    let tr = app.tr;
+    let dialog_title = title(&fill(tr.title_priority, &[&pid, &name]).to_string());
     let classes = WindowsPriorityClass::all();
-    let area = centered_rect_fixed(55, (classes.len() + 8) as u16, frame.area());
 
     // Read efficiency state from the captured pid (not the live selection): a
     // background re-sort can move a different process under the cursor while the
@@ -723,6 +785,10 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
     let theme = app.theme.clone();
 
     // Build list of priority classes with base priority values
+    let name_width = classes
+        .iter()
+        .map(|class| unicode_width::UnicodeWidthStr::width(class.name(tr)))
+        .fold(14, usize::max);
     let mut items: Vec<ListItem> = classes
         .iter()
         .enumerate()
@@ -735,10 +801,13 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
             };
             ListItem::new(Line::from(Span::styled(
                 format!(
-                    "{}{:<14} (base priority: {:>2})",
+                    "{}{} {}",
                     indicator,
-                    class.name(),
-                    class.base_priority()
+                    pad_cells(class.name(tr), name_width),
+                    fill(
+                        tr.priority_base,
+                        &[&format_args!("{:>2}", class.base_priority())]
+                    )
                 ),
                 style,
             )))
@@ -750,14 +819,17 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
     // visible even when the class list scrolls on short terminals).
     items.push(ListItem::new(Line::from("")));
     let efficiency_status = if efficiency_mode {
-        "ON 🌿"
+        format!("{} 🌿", tr.priority_efficiency_on)
     } else if !crate::system::efficiency_read_supported() {
-        "Unknown (read unsupported on this OS)"
+        tr.priority_efficiency_unknown.to_string()
     } else {
-        "OFF"
+        tr.priority_efficiency_off.to_string()
     };
-    items.push(ListItem::new(Line::from(vec![
-        Span::styled("  [E] Efficiency Mode: ", Style::default().fg(theme.label)),
+    let efficiency_line = Line::from(vec![
+        Span::styled(
+            format!("  {} ", tr.priority_efficiency),
+            Style::default().fg(theme.label),
+        ),
         Span::styled(
             efficiency_status,
             Style::default().fg(if efficiency_mode {
@@ -766,14 +838,21 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
                 theme.text_dim
             }),
         ),
-    ])));
-    items.push(ListItem::new(Line::from(Span::styled(
-        "↑↓ select, E efficiency, Enter apply, Esc cancel",
+    ]);
+    let hint_line = Line::from(Span::styled(
+        tr.priority_hint,
         Style::default().fg(theme.text_dim),
-    ))));
+    ));
+    let footer = [efficiency_line, hint_line];
+    let area = centered_rect_fixed(
+        dialog_width(55, &footer),
+        (classes.len() + 8) as u16,
+        frame.area(),
+    );
+    items.extend(footer.map(ListItem::new));
 
     let block = Block::default()
-        .title(format!(" Set Priority: {} ", process_info))
+        .title(dialog_title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -789,15 +868,23 @@ pub fn draw_setup(frame: &mut Frame, app: &mut App) {
     };
     let selected = *selected;
     let theme = &app.theme;
+    let tr = app.tr;
     let area = centered_rect(60, 60, frame.area());
+    // Values line up in one column after the widest label.
+    let label_width = SetupItem::ALL
+        .iter()
+        .map(|item| unicode_width::UnicodeWidthStr::width(item.label(tr)))
+        .fold(28, usize::max);
 
     // Entries come from SetupEntry::ALL — headers and items in display order.
     let items: Vec<ListItem> = SetupEntry::ALL
         .iter()
         .enumerate()
         .map(|(idx, entry)| match entry {
-            SetupEntry::Section(title) => {
-                let rule_len = 42usize.saturating_sub(title.len() + 4);
+            SetupEntry::Section(section) => {
+                let title = section.title(tr);
+                let title_width = unicode_width::UnicodeWidthStr::width(title);
+                let rule_len = 42usize.saturating_sub(title_width + 4);
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("── {} ", title),
@@ -810,7 +897,7 @@ pub fn draw_setup(frame: &mut Frame, app: &mut App) {
             }
             SetupEntry::Item(item) => ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!("   {:<28} ", item.label()),
+                    format!("   {} ", pad_cells(item.label(tr), label_width)),
                     item_style(idx == selected, theme),
                 ),
                 Span::styled(
@@ -822,7 +909,7 @@ pub fn draw_setup(frame: &mut Frame, app: &mut App) {
         .collect();
 
     let block = Block::default()
-        .title(" Setup (Enter to toggle, Esc to close) ")
+        .title(title(tr.title_setup))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -833,51 +920,184 @@ pub fn draw_setup(frame: &mut Frame, app: &mut App) {
 
 /// The displayed value for a Setup row, read from live app/config state.
 fn setup_item_value(item: SetupItem, app: &App) -> String {
+    let tr = app.tr;
     match item {
         SetupItem::RefreshRate => format!("{} ms", app.config.refresh_rate_ms),
-        SetupItem::AutoUpdate => bool_to_str(app.config.auto_update),
-        SetupItem::MouseEnabled => bool_to_str(app.config.mouse_enabled),
-        SetupItem::CpuMeterMode => meter_mode_str(app.config.cpu_meter_mode),
-        SetupItem::MemoryMeterMode => meter_mode_str(app.config.memory_meter_mode),
-        SetupItem::GpuMeterMode => meter_mode_str(app.config.gpu_meter_mode),
-        SetupItem::NpuMeterMode => meter_mode_str(app.config.npu_meter_mode),
-        SetupItem::ShowKernelThreads => bool_to_str(app.config.show_kernel_threads),
-        SetupItem::ShowUserThreads => bool_to_str(app.config.show_user_threads),
-        SetupItem::ShowProgramPath => bool_to_str(app.config.show_program_path),
-        SetupItem::HighlightBasename => bool_to_str(app.config.highlight_basename),
-        SetupItem::HighlightNewProcesses => bool_to_str(app.config.highlight_new_processes),
-        SetupItem::HighlightLargeNumbers => bool_to_str(app.config.highlight_large_numbers),
-        SetupItem::IrixMode => bool_to_str(app.config.irix_mode),
-        SetupItem::CountCpusFromOne => bool_to_str(app.config.count_cpus_from_one),
-        SetupItem::TreeView => bool_to_str(app.tree_view),
-        SetupItem::ConfirmKill => bool_to_str(app.config.confirm_kill),
+        SetupItem::AutoUpdate => yes_no(app.config.auto_update, tr).to_string(),
+        SetupItem::MouseEnabled => yes_no(app.config.mouse_enabled, tr).to_string(),
+        SetupItem::CpuMeterMode => meter_mode_name(app.config.cpu_meter_mode, tr).to_string(),
+        SetupItem::MemoryMeterMode => meter_mode_name(app.config.memory_meter_mode, tr).to_string(),
+        SetupItem::GpuMeterMode => meter_mode_name(app.config.gpu_meter_mode, tr).to_string(),
+        SetupItem::NpuMeterMode => meter_mode_name(app.config.npu_meter_mode, tr).to_string(),
+        SetupItem::ShowKernelThreads => yes_no(app.config.show_kernel_threads, tr).to_string(),
+        SetupItem::ShowUserThreads => yes_no(app.config.show_user_threads, tr).to_string(),
+        SetupItem::ShowProgramPath => yes_no(app.config.show_program_path, tr).to_string(),
+        SetupItem::HighlightBasename => yes_no(app.config.highlight_basename, tr).to_string(),
+        SetupItem::HighlightNewProcesses => {
+            yes_no(app.config.highlight_new_processes, tr).to_string()
+        }
+        SetupItem::HighlightLargeNumbers => {
+            yes_no(app.config.highlight_large_numbers, tr).to_string()
+        }
+        SetupItem::IrixMode => yes_no(app.config.irix_mode, tr).to_string(),
+        SetupItem::CountCpusFromOne => yes_no(app.config.count_cpus_from_one, tr).to_string(),
+        SetupItem::TreeView => yes_no(app.tree_view, tr).to_string(),
+        SetupItem::ConfirmKill => yes_no(app.config.confirm_kill, tr).to_string(),
+        SetupItem::Language => app.language.name.to_string(),
         SetupItem::ColorScheme => app.config.color_scheme.name().to_string(),
         SetupItem::ConfigureColumns => "→".to_string(),
         SetupItem::GpuMeterAdapter => app
             .config
             .gpu_meter_adapter
             .clone()
-            .unwrap_or_else(|| "Auto".to_string()),
+            .unwrap_or_else(|| tr.gpu_auto.to_string()),
         SetupItem::ResetAllSettings => "⚠".to_string(),
     }
 }
 
-fn bool_to_str(val: bool) -> String {
-    if val {
-        "Yes".to_string()
-    } else {
-        "No".to_string()
+fn yes_no(value: bool, tr: &Strings) -> &'static str {
+    if value { tr.yes } else { tr.no }
+}
+
+fn meter_mode_name(mode: crate::config::MeterMode, tr: &Strings) -> &'static str {
+    use crate::config::MeterMode;
+    match mode {
+        MeterMode::Bar => tr.mode_bar,
+        MeterMode::Text => tr.mode_text,
+        MeterMode::Graph => tr.mode_graph,
+        MeterMode::Hidden => tr.mode_hidden,
     }
 }
 
-fn meter_mode_str(mode: crate::config::MeterMode) -> String {
-    use crate::config::MeterMode;
-    match mode {
-        MeterMode::Bar => "Bar".to_string(),
-        MeterMode::Text => "Text".to_string(),
-        MeterMode::Graph => "Graph".to_string(),
-        MeterMode::Hidden => "Hidden".to_string(),
-    }
+/// The process details as text, one `label  value` row per line.
+fn process_info_text(proc: &crate::system::ProcessInfo, tr: &Strings) -> String {
+    use std::fmt::Write as _;
+
+    let status_desc = match proc.status {
+        b'R' => tr.state_running,
+        b'S' => tr.state_sleeping,
+        b'I' => tr.state_idle,
+        b'Z' => tr.state_zombie,
+        b'T' => tr.state_stopped,
+        b'?' => tr.state_not_exposed,
+        _ => tr.unknown,
+    };
+    let exe_path: &str = if proc.exe_path.is_empty() {
+        tr.info_access_denied
+    } else {
+        &proc.exe_path
+    };
+    let architecture = match proc.arch.as_str() {
+        "" => tr.info_native,
+        name => name,
+    };
+    let elevated = if proc.is_elevated {
+        format!("{} 🛡️", tr.yes)
+    } else {
+        tr.no.to_string()
+    };
+    let efficiency = if proc.efficiency_mode {
+        format!("{} 🌿", tr.yes)
+    } else if !crate::system::efficiency_read_supported() {
+        tr.info_efficiency_unknown.to_string()
+    } else {
+        tr.no.to_string()
+    };
+    let tenths = |value: f32| crate::numfmt::tenths_str(value, 0);
+
+    let mut out = String::new();
+    let mut section = |title: &str, rows: &[(&str, &dyn std::fmt::Display)]| {
+        if out.is_empty() {
+            let _ = write!(out, " {title}\n\n");
+        } else {
+            let _ = write!(out, "\n{}\n\n{title}\n\n", "─".repeat(55));
+        }
+        for (label, value) in rows {
+            let _ = writeln!(out, "{} {value}", pad_cells(label, 15));
+        }
+    };
+    section(
+        tr.info_process,
+        &[
+            (tr.info_pid, &proc.pid),
+            (tr.info_parent_pid, &proc.parent_pid),
+            (tr.info_name, &proc.name),
+            (tr.info_user, &proc.user),
+            (
+                tr.info_status,
+                &format_args!("{} ({status_desc})", proc.status_char()),
+            ),
+            (tr.info_architecture, &architecture),
+        ],
+    );
+    section(
+        tr.info_scheduling,
+        &[
+            (tr.info_base_priority, &proc.priority),
+            (
+                tr.info_priority_class,
+                &crate::app::WindowsPriorityClass::from_base_priority(proc.priority).name(tr),
+            ),
+            (tr.info_elevated, &elevated),
+            (tr.info_efficiency, &efficiency),
+        ],
+    );
+    section(
+        tr.info_resources,
+        &[
+            (tr.info_threads, &proc.thread_count),
+            (tr.info_handles, &proc.handle_count),
+            (
+                tr.info_cpu_usage,
+                &format_args!("{}%", tenths(proc.cpu_percent)),
+            ),
+            (
+                tr.info_memory_usage,
+                &format_args!("{}%", tenths(proc.mem_percent)),
+            ),
+            (tr.info_virtual_memory, &format_bytes(proc.virtual_mem)),
+            (tr.info_resident_memory, &format_bytes(proc.resident_mem)),
+            (tr.info_shared_memory, &format_bytes(proc.shared_mem)),
+            (tr.info_cpu_time, &proc.format_cpu_time()),
+        ],
+    );
+    section(
+        tr.info_disk,
+        &[
+            (
+                tr.info_read_rate,
+                &format_args!("{}/s", format_bytes(proc.io_read_rate)),
+            ),
+            (
+                tr.info_write_rate,
+                &format_args!("{}/s", format_bytes(proc.io_write_rate)),
+            ),
+            (tr.info_read_total, &format_bytes(proc.io_read_bytes)),
+            (tr.info_write_total, &format_bytes(proc.io_write_bytes)),
+        ],
+    );
+    section(
+        tr.info_accelerators,
+        &[
+            (
+                tr.info_gpu_usage,
+                &format_args!("{}%", tenths(proc.gpu_percent)),
+            ),
+            (tr.info_gpu_memory, &format_bytes(proc.gpu_memory)),
+            (
+                tr.info_npu_usage,
+                &format_args!("{}%", tenths(proc.npu_percent)),
+            ),
+            (tr.info_npu_memory, &format_bytes(proc.npu_memory)),
+        ],
+    );
+    section(tr.info_paths, &[]);
+    let _ = write!(
+        out,
+        "{}\n   {exe_path}\n\n{}",
+        tr.info_executable, tr.info_hint
+    );
+    out
 }
 
 /// Draw process info dialog
@@ -889,129 +1109,7 @@ pub fn draw_process_info(frame: &mut Frame, app: &mut App) {
     let area = centered_rect(70, 80, frame.area());
 
     // Use captured target to prevent race condition with list refresh
-    let content = {
-        let proc = &**target;
-        let status_desc = match proc.status {
-            b'R' => "Running",
-            b'S' => "Sleeping",
-            b'I' => "Idle",
-            b'Z' => "Zombie",
-            b'T' => "Stopped",
-            b'?' => "Unknown (not exposed by Windows native process query)",
-            _ => "Unknown",
-        };
-
-        let exe_display = if proc.exe_path.is_empty() {
-            "(access denied)".to_string()
-        } else {
-            proc.exe_path.to_string()
-        };
-
-        let arch_str = match proc.arch.as_str() {
-            "" => "Native",
-            s => s,
-        };
-
-        let elevated_str = if proc.is_elevated {
-            "Yes 🛡️"
-        } else {
-            "No"
-        };
-        let efficiency_str = if proc.efficiency_mode {
-            "Yes 🌿"
-        } else if !crate::system::efficiency_read_supported() {
-            "Unknown (unsupported on this OS)"
-        } else {
-            "No"
-        };
-
-        format!(
-            " PROCESS\n\
-             \n\
-             PID             {}\n\
-             Parent PID      {}\n\
-             Name            {}\n\
-             User            {}\n\
-             Status          {} ({})\n\
-             Architecture    {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             SCHEDULING\n\
-             \n\
-             Base Priority   {}\n\
-             Priority Class  {}\n\
-             Elevated        {}\n\
-             Efficiency Mode {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             RESOURCES\n\
-             \n\
-             Threads         {}\n\
-             Handles         {}\n\
-             CPU Usage       {}%\n\
-             Memory Usage    {}%\n\
-             Virtual Memory  {}\n\
-             Resident Memory {}\n\
-             Shared Memory   {}\n\
-             CPU Time        {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             DISK I/O\n\
-             \n\
-             Read Rate       {}/s\n\
-             Write Rate      {}/s\n\
-             Read (total)    {}\n\
-             Write (total)   {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             GPU & ACCELERATORS\n\
-             \n\
-             GPU Usage       {}%\n\
-             GPU Memory      {}\n\
-             NPU Usage       {}%\n\
-             NPU Memory      {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             PATHS\n\
-             \n\
-             Executable\n   {}\n\
-             \n\
-             Esc/q close   ↑/↓ PgUp/PgDn scroll",
-            proc.pid,
-            proc.parent_pid,
-            proc.name,
-            proc.user,
-            proc.status_char(),
-            status_desc,
-            arch_str,
-            proc.priority,
-            crate::app::WindowsPriorityClass::from_base_priority(proc.priority).name(),
-            elevated_str,
-            efficiency_str,
-            proc.thread_count,
-            proc.handle_count,
-            crate::numfmt::tenths_str(proc.cpu_percent, 0),
-            crate::numfmt::tenths_str(proc.mem_percent, 0),
-            format_bytes(proc.virtual_mem),
-            format_bytes(proc.resident_mem),
-            format_bytes(proc.shared_mem),
-            proc.format_cpu_time(),
-            format_bytes(proc.io_read_rate),
-            format_bytes(proc.io_write_rate),
-            format_bytes(proc.io_read_bytes),
-            format_bytes(proc.io_write_bytes),
-            crate::numfmt::tenths_str(proc.gpu_percent, 0),
-            format_bytes(proc.gpu_memory),
-            crate::numfmt::tenths_str(proc.npu_percent, 0),
-            format_bytes(proc.npu_memory),
-            exe_display,
-        )
-    };
+    let content = process_info_text(target, app.tr);
 
     let wrap_width = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = content
@@ -1051,7 +1149,7 @@ pub fn draw_error(frame: &mut Frame, app: &mut App, error: &str) {
     let theme = &app.theme;
     let style = Style::default().fg(theme.failed_read).bg(theme.background);
     let block = Block::default()
-        .title(" Error ")
+        .title(title(app.tr.title_error))
         .borders(Borders::ALL)
         .border_style(style)
         .style(style);
@@ -1083,10 +1181,12 @@ pub fn draw_error(frame: &mut Frame, app: &mut App, error: &str) {
         content_area,
     );
     if inner.height > 0 {
-        let hint = if width >= 50 {
-            "↑/↓ PgUp/PgDn scroll; other keys dismiss"
-        } else if width >= 24 {
-            "↑/↓ scroll; Esc close"
+        use unicode_width::UnicodeWidthStr;
+        let (long, short) = (app.tr.error_hint, app.tr.error_hint_short);
+        let hint = if usize::from(width) >= 50.max(long.width() + 2) {
+            long
+        } else if usize::from(width) >= 24.max(short.width() + 2) {
+            short
         } else {
             "Esc"
         };
@@ -1140,7 +1240,7 @@ pub fn draw_user_select(frame: &mut Frame, app: &mut App) {
 
     // "All users" option
     items.push(ListItem::new(Line::from(Span::styled(
-        " [All users]",
+        format!(" {}", app.tr.users_all),
         item_style(index == 0, theme),
     ))));
 
@@ -1153,7 +1253,7 @@ pub fn draw_user_select(frame: &mut Frame, app: &mut App) {
     }
 
     let block = Block::default()
-        .title(" Filter by User ")
+        .title(title(app.tr.title_users))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -1171,18 +1271,16 @@ pub fn draw_environment(frame: &mut Frame, app: &mut App) {
     let area = centered_rect(80, 80, frame.area());
     let theme = app.theme.clone();
 
+    let tr = app.tr;
     let content = app
         .process_by_identity(identity)
         .map(|proc| {
             format!(
-                "{} (PID: {})\n\nEnvironment inspection is not implemented.\n\nPress Esc to close",
-                proc.name, proc.pid
+                "{} (PID: {})\n\n{}\n\n{}",
+                proc.name, proc.pid, tr.environment_unavailable, tr.environment_close
             )
         })
-        .unwrap_or_else(|| {
-            "Environment inspection is not implemented.\n\nProcess is no longer available."
-                .to_string()
-        });
+        .unwrap_or_else(|| format!("{}\n\n{}", tr.environment_unavailable, tr.process_gone));
 
     let wrap_width = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = content
@@ -1195,7 +1293,7 @@ pub fn draw_environment(frame: &mut Frame, app: &mut App) {
         return;
     };
     let block = Block::default()
-        .title(" Environment ")
+        .title(title(tr.title_environment))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -1209,6 +1307,46 @@ pub fn draw_environment(frame: &mut Frame, app: &mut App) {
         scroll,
     );
     cache_dialog_geometry(app, area);
+}
+
+/// Draw the language picker
+pub fn draw_language(frame: &mut Frame, app: &mut App) {
+    let DialogState::Language { index, downloaded } = &app.dialog else {
+        return;
+    };
+    let index = *index;
+    let theme = &app.theme;
+
+    let lines: Vec<Line> = LANGUAGES
+        .iter()
+        .zip(downloaded)
+        .enumerate()
+        .map(|(row, (language, downloaded))| {
+            let marker = if language == app.language { "●" } else { " " };
+            let mut text = format!(" {marker} {}", language.name);
+            if language.english_name != language.name {
+                text = format!("{text} - {}", language.english_name);
+            }
+            if !downloaded {
+                text = format!("{text} {}", app.tr.language_download);
+            }
+            Line::from(Span::styled(text, item_style(row == index, theme)))
+        })
+        .collect();
+    let area = centered_rect_fixed(
+        dialog_width(44, &lines),
+        (lines.len() + 2) as u16,
+        frame.area(),
+    );
+    let items = lines.into_iter().map(ListItem::new).collect();
+
+    let block = Block::default()
+        .title(title(app.tr.title_language))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.background));
+    let style = Style::default().fg(theme.text).bg(theme.background);
+    render_list_dialog(frame, app, area, block, style, items, index, 0, 0);
 }
 
 /// Draw color scheme selection dialog
@@ -1238,7 +1376,7 @@ pub fn draw_color_scheme(frame: &mut Frame, app: &mut App) {
         .collect();
 
     let block = Block::default()
-        .title(" Color Scheme ")
+        .title(title(app.tr.title_colors))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -1262,8 +1400,9 @@ pub fn draw_gpu_select(frame: &mut Frame, app: &mut App) {
     let mut items: Vec<ListItem> = Vec::with_capacity(num);
     items.push(ListItem::new(Line::from(Span::styled(
         format!(
-            "{} Auto (most VRAM)",
-            if current.is_none() { "●" } else { " " }
+            "{} {}",
+            if current.is_none() { "●" } else { " " },
+            app.tr.gpu_auto_long
         ),
         item_style(index == 0, theme),
     ))));
@@ -1280,7 +1419,7 @@ pub fn draw_gpu_select(frame: &mut Frame, app: &mut App) {
     }
 
     let block = Block::default()
-        .title(" GPU Meter Adapter ")
+        .title(title(app.tr.title_gpu))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -1297,11 +1436,12 @@ pub fn draw_command_wrap(frame: &mut Frame, app: &mut App) {
     let area = centered_rect(80, 70, frame.area());
     let theme = app.theme.clone();
 
+    let tr = app.tr;
     let text_lines = if let Some(proc) = app.process_by_identity(identity) {
         let mut lines = vec![
-            format!("Process: {} (PID: {})", proc.name, proc.pid),
+            fill(tr.path_process, &[&proc.name, &proc.pid]).to_string(),
             String::new(),
-            "Executable path (or process name):".to_string(),
+            tr.path_label.to_string(),
             String::new(),
         ];
 
@@ -1313,7 +1453,7 @@ pub fn draw_command_wrap(frame: &mut Frame, app: &mut App) {
 
         lines
     } else {
-        vec!["No process selected".to_string()]
+        vec![tr.path_no_process.to_string()]
     };
 
     let lines: Vec<Line> = text_lines.into_iter().map(Line::from).collect();
@@ -1322,7 +1462,7 @@ pub fn draw_command_wrap(frame: &mut Frame, app: &mut App) {
         return;
     };
     let block = Block::default()
-        .title(" Executable Path (w to close) ")
+        .title(title(tr.title_path))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -1381,12 +1521,12 @@ pub fn draw_column_config(frame: &mut Frame, app: &mut App) {
     // the column list scrolls on short terminals).
     items.push(ListItem::new(Line::from("")));
     items.push(ListItem::new(Line::from(vec![Span::styled(
-        "Shift+↑↓ to reorder",
+        app.tr.columns_hint,
         Style::default().fg(theme.text_dim),
     )])));
 
     let block = Block::default()
-        .title(" Columns (Space to toggle) ")
+        .title(title(app.tr.title_columns))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
@@ -1416,7 +1556,7 @@ pub fn draw_affinity(frame: &mut Frame, app: &mut App) {
     let proc_name = app
         .process_by_identity(identity)
         .map(|p| format!("{} (PID: {})", p.name, p.pid))
-        .unwrap_or_else(|| "Unknown".to_string());
+        .unwrap_or_else(|| app.tr.unknown.to_string());
 
     let theme = &app.theme;
 
@@ -1449,7 +1589,7 @@ pub fn draw_affinity(frame: &mut Frame, app: &mut App) {
     }
 
     let block = Block::default()
-        .title(" CPU Affinity ")
+        .title(title(app.tr.title_affinity))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));

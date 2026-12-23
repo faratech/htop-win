@@ -126,6 +126,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         DialogState::ProcessInfo { .. } => dialogs::draw_process_info(frame, app),
         DialogState::UserSelect { .. } => dialogs::draw_user_select(frame, app),
         DialogState::Environment { .. } => dialogs::draw_environment(frame, app),
+        DialogState::Language { .. } => dialogs::draw_language(frame, app),
         DialogState::ColorScheme { .. } => dialogs::draw_color_scheme(frame, app),
         DialogState::GpuSelect { .. } => dialogs::draw_gpu_select(frame, app),
         DialogState::CommandWrap { .. } => dialogs::draw_command_wrap(frame, app),
@@ -192,6 +193,33 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let line = Line::from(spans);
     frame.paint_line(area, &line, Style::default().bg(theme.background));
+}
+
+/// Append `text` to `out`, cut or space-padded to exactly `width` cells.
+/// Terminal cells, not characters: a Chinese character takes two.
+pub(crate) fn push_cells(out: &mut String, text: &str, width: usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut used = 0;
+    for cluster in text.graphemes(true) {
+        let cells = cluster.width();
+        if used + cells > width {
+            break;
+        }
+        out.push_str(cluster);
+        used += cells;
+    }
+    out.extend(std::iter::repeat_n(' ', width - used));
+}
+
+/// `text` space-padded to at least `width` cells (the cell-aware `{:<width$}`).
+pub(crate) fn pad_cells(text: &str, width: usize) -> String {
+    let missing = width.saturating_sub(unicode_width::UnicodeWidthStr::width(text));
+    let mut out = String::with_capacity(text.len() + missing);
+    out.push_str(text);
+    out.extend(std::iter::repeat_n(' ', missing));
+    out
 }
 
 /// Center a rectangle within another

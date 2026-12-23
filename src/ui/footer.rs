@@ -1,10 +1,18 @@
 use crate::terminal::{Frame, Line, Modifier, Rect, Span, Style};
 
+use super::push_cells;
 use super::text_pool::{pooled_fmt, pooled_str, pooled_string, recycle_spans};
 use crate::app::{App, DialogState, FocusRegion};
+use crate::i18n::fill;
 
-/// Blank run for empty footer slots (max slot width: label 6 + gap 1 + key 1).
-const FOOTER_BLANKS: &str = "                                ";
+/// Widest label drawn; longer ones (from a language pack) are cut.
+const MAX_LABEL_WIDTH: u16 = 12;
+/// Blank run for empty footer slots (label + gap 1 + key 1).
+const FOOTER_BLANKS: &str = "              ";
+const _: () = assert!(FOOTER_BLANKS.len() == MAX_LABEL_WIDTH as usize + 2);
+
+/// One function key bar slot: F-key number for click regions, key text, label.
+type KeySlot = (Option<u8>, &'static str, &'static str);
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let function_keys = get_function_keys_with_num(app);
@@ -17,7 +25,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Compute the label width that will fit in this terminal. Labels max out at
     // 6 chars (htop's default) but shrink down to 0 on very narrow widths so at
     // least the key numbers stay visible.
-    let label_width = compute_label_width(function_keys, area.width);
+    let label_width = compute_label_width(&function_keys, area.width);
     let slot_gap = 1;
     let empty_slot_width = label_width + slot_gap + 1; // 1 char stand-in for missing key + label + gap
 
@@ -27,7 +35,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // htop style: F1Help  F2Setup (key is black on cyan, label is white, no space between)
     let mut spans = Vec::with_capacity(function_keys.len() * 3);
-    for (key_num, key_str, label) in function_keys {
+    for (key_num, key_str, label) in &function_keys {
         if key_str.is_empty() {
             // Empty key/label pair — fill with blanks sized to match other slots
             x_pos += empty_slot_width;
@@ -72,11 +80,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             };
 
             // Truncate label to the dynamic label width (avoids overflow
-            // on narrow terminals) and left-pad to fill the cell.
+            // on narrow terminals) and pad it to fill the slot.
             let mut label_padded = pooled_string();
-            label_padded.extend(label.chars().take(label_width as usize));
-            let missing = (label_width as usize).saturating_sub(label_padded.chars().count());
-            label_padded.extend(std::iter::repeat_n(' ', missing));
+            push_cells(&mut label_padded, label, usize::from(label_width));
 
             spans.extend([
                 Span::styled(*key_str, Style::default().fg(key_fg).bg(key_bg)),
@@ -103,10 +109,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 /// Pick the largest label width (0..=6) that lets the whole footer fit in
 /// `available_width`. Returns 6 on roomy terminals (htop default); shrinks on
 /// narrow ones so at least the `F1`/`F2`/… key numbers remain visible.
-fn compute_label_width(
-    function_keys: &[(Option<u8>, &'static str, &'static str)],
-    available_width: u16,
-) -> u16 {
+fn compute_label_width(function_keys: &[KeySlot], available_width: u16) -> u16 {
     // Sum of key display widths (keys with empty strings stand in for a 1-cell blank).
     let key_chars_total: u16 = function_keys
         .iter()
@@ -125,7 +128,7 @@ fn compute_label_width(
         .map(|(_, _, l)| unicode_width::UnicodeWidthStr::width(*l) as u16)
         .max()
         .unwrap_or(6)
-        .max(6);
+        .clamp(6, MAX_LABEL_WIDTH);
     for candidate in (0..=max_label).rev() {
         // Each slot consumes `key_chars + candidate + 1 gap` (or
         // `1 + candidate + 1 gap` for empty slots).
@@ -137,11 +140,19 @@ fn compute_label_width(
     0
 }
 
-/// Returns function keys with: (Option<function_key_number>, key_text, label)
-/// The function key number is used for registering click regions (e.g., Some(1) for F1)
-fn get_function_keys_with_num(app: &App) -> &'static [(Option<u8>, &'static str, &'static str)] {
+/// Up to ten slots, the rest blank.
+fn key_slots(used: &[KeySlot]) -> [KeySlot; 10] {
+    let mut slots = [(None, "", ""); 10];
+    slots[..used.len()].copy_from_slice(used);
+    slots
+}
+
+/// The function key bar for the current dialog, or the main screen.
+/// The function key number registers click regions (e.g., Some(1) for F1).
+fn get_function_keys_with_num(app: &App) -> [KeySlot; 10] {
+    let tr = app.tr;
     match &app.dialog {
-        DialogState::Help { .. } => &[
+        DialogState::Help { .. } => [
             (Some(1), "F1", ""),
             (Some(2), "F2", ""),
             (Some(3), "F3", ""),
@@ -151,187 +162,72 @@ fn get_function_keys_with_num(app: &App) -> &'static [(Option<u8>, &'static str,
             (Some(7), "F7", ""),
             (Some(8), "F8", ""),
             (Some(9), "F9", ""),
-            (Some(10), "F10", "Quit"),
+            (Some(10), "F10", tr.key_quit),
         ],
-        DialogState::Search { .. } => &[
-            (None, "Enter", "Done"),
-            (None, "Esc", "Cancel"),
-            (Some(3), "F3", "Next"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::Filter { .. } => &[
-            (None, "Enter", "Done"),
-            (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::SortSelect { .. } => &[
-            (None, "Enter", "Select"),
-            (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::Kill { .. } => &[
-            (None, "Enter", "Kill"),
-            (None, "S", "Suspend"),
-            (None, "R", "Resume"),
-            (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::ConfirmReset => &[
-            (None, "Enter", "Reset"),
-            (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::Priority { .. } => &[
-            (None, "↑/↓", "Select"),
-            (None, "Enter", "Set"),
-            (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::UserSelect { .. } => &[
-            (None, "Enter", "Select"),
-            (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::Environment { .. } => &[
-            (None, "Esc", "Close"),
-            (None, "↑↓", "Scroll"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::ColorScheme { .. } | DialogState::GpuSelect { .. } => &[
-            (None, "Enter", "Select"),
-            (None, "Esc", "Back"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::CommandWrap { .. } => &[
-            (None, "Esc", "Close"),
-            (None, "↑↓", "Scroll"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::ColumnConfig { .. } => &[
-            (None, "Space", "Toggle"),
-            (None, "Shift+↑↓", "Order"),
-            (None, "Esc", "Done"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::Affinity { .. } => &[
-            (None, "Space", "Toggle"),
-            (None, "a", "All"),
-            (None, "n", "None"),
-            (None, "Enter", "Apply"),
-            (None, "Esc", "Cancel"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::ProcessInfo { .. } => &[
-            (None, "Esc", "Close"),
-            (None, "↑↓", "Scroll"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::Setup { .. } => &[
-            (None, "Enter", "Toggle"),
-            (None, "←/→", "Adjust"),
-            (Some(2), "F2", "Done"),
-            (None, "Esc", "Done"),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-            (None, "", ""),
-        ],
-        DialogState::None => &[
-            (Some(1), "F1", "Help"),
-            (Some(2), "F2", "Setup"),
-            (Some(3), "F3", "Search"),
-            (Some(4), "F4", "Filter"),
-            (Some(5), "F5", "Tree"),
-            (Some(6), "F6", "SortBy"),
-            (Some(7), "F7", "Nice -"),
-            (Some(8), "F8", "Nice +"),
-            (Some(9), "F9", "Kill"),
-            (Some(10), "F10", "Quit"),
+        DialogState::Search { .. } => key_slots(&[
+            (None, "Enter", tr.key_done),
+            (None, "Esc", tr.key_cancel),
+            (Some(3), "F3", tr.key_next),
+        ]),
+        DialogState::Filter { .. } => {
+            key_slots(&[(None, "Enter", tr.key_done), (None, "Esc", tr.key_cancel)])
+        }
+        DialogState::SortSelect { .. } | DialogState::UserSelect { .. } => {
+            key_slots(&[(None, "Enter", tr.key_select), (None, "Esc", tr.key_cancel)])
+        }
+        DialogState::Kill { .. } => key_slots(&[
+            (None, "Enter", tr.key_kill),
+            (None, "S", tr.key_suspend),
+            (None, "R", tr.key_resume),
+            (None, "Esc", tr.key_cancel),
+        ]),
+        DialogState::ConfirmReset => {
+            key_slots(&[(None, "Enter", tr.key_reset), (None, "Esc", tr.key_cancel)])
+        }
+        DialogState::Priority { .. } => key_slots(&[
+            (None, "↑/↓", tr.key_select),
+            (None, "Enter", tr.key_set),
+            (None, "Esc", tr.key_cancel),
+        ]),
+        DialogState::Environment { .. }
+        | DialogState::CommandWrap { .. }
+        | DialogState::ProcessInfo { .. } => {
+            key_slots(&[(None, "Esc", tr.key_close), (None, "↑↓", tr.key_scroll)])
+        }
+        DialogState::Language { .. }
+        | DialogState::ColorScheme { .. }
+        | DialogState::GpuSelect { .. } => {
+            key_slots(&[(None, "Enter", tr.key_select), (None, "Esc", tr.key_back)])
+        }
+        DialogState::ColumnConfig { .. } => key_slots(&[
+            (None, "Space", tr.key_toggle),
+            (None, "Shift+↑↓", tr.key_order),
+            (None, "Esc", tr.key_done),
+        ]),
+        DialogState::Affinity { .. } => key_slots(&[
+            (None, "Space", tr.key_toggle),
+            (None, "a", tr.key_all),
+            (None, "n", tr.key_none),
+            (None, "Enter", tr.key_apply),
+            (None, "Esc", tr.key_cancel),
+        ]),
+        DialogState::Setup { .. } => key_slots(&[
+            (None, "Enter", tr.key_toggle),
+            (None, "←/→", tr.key_adjust),
+            (Some(2), "F2", tr.key_done),
+            (None, "Esc", tr.key_done),
+        ]),
+        DialogState::None => [
+            (Some(1), "F1", tr.key_help),
+            (Some(2), "F2", tr.key_setup),
+            (Some(3), "F3", tr.key_search),
+            (Some(4), "F4", tr.key_filter),
+            (Some(5), "F5", tr.key_tree),
+            (Some(6), "F6", tr.key_sort),
+            (Some(7), "F7", tr.key_raise_priority),
+            (Some(8), "F8", tr.key_lower_priority),
+            (Some(9), "F9", tr.key_kill),
+            (Some(10), "F10", tr.key_quit),
         ],
     }
 }
@@ -341,13 +237,14 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
 
     let mut spans = Vec::new();
     let theme = &app.theme;
+    let tr = app.tr;
 
     // Show error message (high priority) - expires after 5 seconds
     if let Some((ref error, time)) = app.last_error
         && time.elapsed() < Duration::from_secs(5)
     {
         spans.push(Span::styled(
-            pooled_fmt(format_args!("ERROR: {} ", error)),
+            pooled_fmt(format_args!("{} ", fill(tr.status_error, &[error]))),
             Style::default()
                 .fg(theme.failed_read)
                 .add_modifier(Modifier::BOLD),
@@ -374,8 +271,8 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     {
         spans.push(Span::styled(
             pooled_fmt(format_args!(
-                "[Update v{} ready - restart to apply] ",
-                version
+                "{} ",
+                fill(tr.status_update_ready, &[version])
             )),
             Style::default()
                 .fg(theme.meter_value_warn)
@@ -385,13 +282,13 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
 
     // Show focus region indicator (Tab to switch)
     let focus_indicator = match app.focus_region {
-        FocusRegion::Header => "[Focus:Header] ",
+        FocusRegion::Header => tr.status_focus_header,
         FocusRegion::ProcessList => "", // Don't show when on default
-        FocusRegion::Footer => "[Focus:Footer] ",
+        FocusRegion::Footer => tr.status_focus_footer,
     };
     if !focus_indicator.is_empty() {
         spans.push(Span::styled(
-            focus_indicator,
+            pooled_fmt(format_args!("{focus_indicator} ")),
             Style::default()
                 .fg(theme.label)
                 .add_modifier(Modifier::BOLD),
@@ -401,7 +298,7 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     // Show paused indicator (high priority - show first)
     if app.paused {
         spans.push(Span::styled(
-            "[PAUSED] ",
+            pooled_fmt(format_args!("{} ", tr.status_paused)),
             Style::default()
                 .fg(theme.paused)
                 .add_modifier(Modifier::BOLD),
@@ -411,7 +308,10 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     // Show follow mode indicator
     if let Some(identity) = app.follow_pid {
         spans.push(Span::styled(
-            pooled_fmt(format_args!("[Follow:{}] ", identity.pid)),
+            pooled_fmt(format_args!(
+                "{} ",
+                fill(tr.status_follow, &[&identity.pid])
+            )),
             Style::default().fg(theme.process_priv),
         ));
     }
@@ -419,14 +319,17 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     // Show user filter if active
     if let Some(ref user) = app.user_filter {
         spans.push(Span::styled(
-            pooled_fmt(format_args!("User: {} ", user)),
+            pooled_fmt(format_args!("{} ", fill(tr.status_user, &[user]))),
             Style::default().fg(theme.process_priv),
         ));
     }
 
     // Show filter if active
     if !app.filter_string.is_empty() {
-        spans.push(Span::styled("Filter: ", Style::default().fg(theme.label)));
+        spans.push(Span::styled(
+            pooled_fmt(format_args!("{} ", tr.label_filter)),
+            Style::default().fg(theme.label),
+        ));
         spans.push(Span::styled(
             pooled_str(&app.filter_string),
             Style::default().fg(theme.text),
@@ -436,7 +339,10 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
 
     // Show search if active
     if !app.search_string.is_empty() {
-        spans.push(Span::styled("Search: ", Style::default().fg(theme.label)));
+        spans.push(Span::styled(
+            pooled_fmt(format_args!("{} ", tr.label_search)),
+            Style::default().fg(theme.label),
+        ));
         spans.push(Span::styled(
             pooled_str(&app.search_string),
             Style::default().fg(theme.text),
@@ -447,7 +353,7 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     // Show tree mode
     if app.tree_view {
         spans.push(Span::styled(
-            "[Tree] ",
+            pooled_fmt(format_args!("{} ", tr.status_tree)),
             Style::default().fg(theme.process_tree),
         ));
     }
@@ -455,7 +361,10 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     // Show tagged count
     if !app.tagged_pids.is_empty() {
         spans.push(Span::styled(
-            pooled_fmt(format_args!("[{} tagged] ", app.tagged_pids.len())),
+            pooled_fmt(format_args!(
+                "{} ",
+                fill(tr.status_tagged, &[&app.tagged_pids.len()])
+            )),
             Style::default().fg(theme.process_tag),
         ));
     }
@@ -463,12 +372,22 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     // Show sort column
     spans.push(Span::styled(
         pooled_fmt(format_args!(
-            "Sort: {}{} ",
-            app.sort_column.name(),
-            if app.sort_ascending { "↑" } else { "↓" }
+            "{} ",
+            fill(
+                tr.status_sort,
+                &[&format_args!(
+                    "{}{}",
+                    app.sort_column.name(),
+                    if app.sort_ascending { "↑" } else { "↓" }
+                )]
+            )
         )),
         Style::default().fg(theme.text_dim),
     ));
+
+    if let Some(hint) = app.language_hint {
+        spans.push(Span::styled(hint, Style::default().fg(theme.label)));
+    }
 
     spans
 }
