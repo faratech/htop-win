@@ -1,6 +1,7 @@
 use crate::terminal::{Frame, Modifier, Rect, RowSeg, RowSpec, Span, Style};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use unicode_width::UnicodeWidthStr;
 
 use super::text_pool::{pooled_fmt, pooled_str, pooled_string, recycle_spans, recycle_vec};
 use crate::app::{App, UIElement, UIRegion};
@@ -794,6 +795,8 @@ fn draw_memory_bar(slots: &mut Slots, app: &App, area: Rect) {
     let total_used = mem.used + mem.shared + mem.buffers;
     let mut mem_info = used_total_text(total_used, mem.total);
     let mem_info_len = mem_info.len();
+    let tr = app.tr;
+    let label_width = tr.meter_memory.width() as u16;
 
     match mode {
         MeterMode::Text => {
@@ -803,7 +806,8 @@ fn draw_memory_bar(slots: &mut Slots, app: &App, area: Rect) {
             slots.line(
                 area,
                 [
-                    Span::styled("Mem: ", label_style),
+                    Span::styled(tr.meter_memory, label_style),
+                    Span::styled(": ", label_style),
                     Span::styled(
                         tenths_text(usage, 5, "%"),
                         Style::default()
@@ -816,14 +820,18 @@ fn draw_memory_bar(slots: &mut Slots, app: &App, area: Rect) {
         }
         MeterMode::Graph => {
             // Graph mode: sparkline using history
-            let graph_width = (area.width.saturating_sub(mem_info_len as u16 + 6) as usize)
+            let graph_width = (area
+                .width
+                .saturating_sub(label_width + mem_info_len as u16 + 3)
+                as usize)
                 .min(max_bar_width(area.width as usize));
             mem_info.push(']');
 
             slots.line(
                 area,
                 [
-                    Span::styled("Mem[", label_style),
+                    Span::styled(tr.meter_memory, label_style),
+                    Span::styled("[", label_style),
                     Span::styled(
                         sparkline_text(&app.mem_history, graph_width),
                         Style::default()
@@ -839,7 +847,7 @@ fn draw_memory_bar(slots: &mut Slots, app: &App, area: Rect) {
             // htop order: used (green) + shared (magenta) + buffers (blue) + cache (yellow)
             // See htop MemoryMeter.c: MemoryMeter_attributes[]
             let info_len = mem_info_len + 1;
-            let bar_width = (area.width.saturating_sub(4 + info_len as u16) as usize)
+            let bar_width = (area.width.saturating_sub(label_width + 1 + info_len as u16) as usize)
                 .min(max_bar_width(area.width as usize));
 
             // Calculate segment percentages (htop style)
@@ -881,7 +889,8 @@ fn draw_memory_bar(slots: &mut Slots, app: &App, area: Rect) {
             slots.line(
                 area,
                 [
-                    Span::styled("Mem[", label_style),
+                    Span::styled(tr.meter_memory, label_style),
+                    Span::styled("[", label_style),
                     // Used memory - green (htop: MEMORY_USED)
                     Span::styled(bar_fill(used_width), Style::default().fg(theme.memory_used)),
                     // Shared memory - magenta (htop: MEMORY_SHARED)
@@ -930,6 +939,8 @@ fn draw_swap_bar(slots: &mut Slots, app: &App, area: Rect) {
     // htop format: "Swp[||||...    X.XXG/X.XXG]"
     let mut swap_info = used_total_text(mem.swap_used, mem.swap_total);
     let swap_info_len = swap_info.len();
+    let tr = app.tr;
+    let label_width = tr.meter_swap.width() as u16;
 
     match mode {
         MeterMode::Text => {
@@ -939,7 +950,8 @@ fn draw_swap_bar(slots: &mut Slots, app: &App, area: Rect) {
             slots.line(
                 area,
                 [
-                    Span::styled("Swp: ", label_style),
+                    Span::styled(tr.meter_swap, label_style),
+                    Span::styled(": ", label_style),
                     Span::styled(
                         tenths_text(usage, 5, "%"),
                         Style::default().fg(theme.swap).add_modifier(Modifier::BOLD),
@@ -950,14 +962,18 @@ fn draw_swap_bar(slots: &mut Slots, app: &App, area: Rect) {
         }
         MeterMode::Graph => {
             // Graph mode: sparkline using history
-            let graph_width = (area.width.saturating_sub(swap_info_len as u16 + 6) as usize)
+            let graph_width = (area
+                .width
+                .saturating_sub(label_width + swap_info_len as u16 + 3)
+                as usize)
                 .min(max_bar_width(area.width as usize));
             swap_info.push(']');
 
             slots.line(
                 area,
                 [
-                    Span::styled("Swp[", label_style),
+                    Span::styled(tr.meter_swap, label_style),
+                    Span::styled("[", label_style),
                     Span::styled(
                         sparkline_text(&app.swap_history, graph_width),
                         Style::default().fg(theme.swap).add_modifier(Modifier::BOLD),
@@ -969,8 +985,8 @@ fn draw_swap_bar(slots: &mut Slots, app: &App, area: Rect) {
         MeterMode::Bar | MeterMode::Hidden => {
             // Bar mode (default)
             let info_len = swap_info_len + 1; // +1 for the closing bracket
-            let bar_width = (area.width.saturating_sub(4 + info_len as u16) as usize)
-                .min(max_bar_width(area.width as usize)); // 4 for "Swp["
+            let bar_width = (area.width.saturating_sub(label_width + 1 + info_len as u16) as usize)
+                .min(max_bar_width(area.width as usize)); // +1 for the "["
             let filled = ((usage.clamp(0.0, 100.0) * bar_width as f32 / 100.0).round() as usize)
                 .min(bar_width);
             let empty = bar_width - filled;
@@ -982,7 +998,8 @@ fn draw_swap_bar(slots: &mut Slots, app: &App, area: Rect) {
             slots.line(
                 area,
                 [
-                    Span::styled("Swp[", label_style),
+                    Span::styled(tr.meter_swap, label_style),
+                    Span::styled("[", label_style),
                     Span::styled(bar_fill(filled), Style::default().fg(bar_color)),
                     Span::styled(bar_empty(empty), Style::default().fg(theme.meter_shadow)),
                     Span::styled(swap_info, Style::default().fg(theme.text)),
@@ -1007,7 +1024,7 @@ fn adapter_info_text(mem_used: u64, mem_total: u64, usage: f32) -> String {
     info
 }
 
-/// GPU and NPU meters: `label` is "GPU" or "NPU".
+/// GPU and NPU meters, which differ in their label, readings and history.
 #[allow(clippy::too_many_arguments)] // one meter's label, readings and history
 fn draw_adapter_bar(
     slots: &mut Slots,
@@ -1023,17 +1040,15 @@ fn draw_adapter_bar(
     let label_style = Style::default()
         .fg(theme.meter_label)
         .add_modifier(Modifier::BOLD);
-    // "GPU: " / "GPU[" without formatting: both labels are three ASCII letters.
-    let (text_label, bar_label) = match label {
-        "NPU" => ("NPU: ", "NPU["),
-        _ => ("GPU: ", "GPU["),
-    };
+
+    let label_width = label.width() as u16;
 
     match mode {
         MeterMode::Text => slots.line(
             area,
             [
-                Span::styled(text_label, label_style),
+                Span::styled(label, label_style),
+                Span::styled(": ", label_style),
                 Span::styled(
                     tenths_text(usage, 5, "%"),
                     Style::default()
@@ -1048,14 +1063,18 @@ fn draw_adapter_bar(
         ),
         MeterMode::Graph => {
             let mut info = adapter_info_text(mem_used, mem_total, usage);
-            let graph_width = (area.width.saturating_sub(info.len() as u16 + 6) as usize)
+            let graph_width = (area
+                .width
+                .saturating_sub(label_width + info.len() as u16 + 3)
+                as usize)
                 .min(max_bar_width(area.width as usize));
             info.push(']');
 
             slots.line(
                 area,
                 [
-                    Span::styled(bar_label, label_style),
+                    Span::styled(label, label_style),
+                    Span::styled("[", label_style),
                     Span::styled(
                         sparkline_text(history, graph_width),
                         Style::default()
@@ -1069,8 +1088,8 @@ fn draw_adapter_bar(
         MeterMode::Bar | MeterMode::Hidden => {
             let mut info = adapter_info_text(mem_used, mem_total, usage);
             let info_len = info.len() + 1; // +1 for the closing bracket
-            let bar_width = (area.width.saturating_sub(4 + info_len as u16) as usize)
-                .min(max_bar_width(area.width as usize)); // 4 for "GPU["
+            let bar_width = (area.width.saturating_sub(label_width + 1 + info_len as u16) as usize)
+                .min(max_bar_width(area.width as usize)); // +1 for the "["
             let filled = ((usage.clamp(0.0, 100.0) * bar_width as f32 / 100.0).round() as usize)
                 .min(bar_width);
             let empty = bar_width - filled;
@@ -1079,7 +1098,8 @@ fn draw_adapter_bar(
             slots.line(
                 area,
                 [
-                    Span::styled(bar_label, label_style),
+                    Span::styled(label, label_style),
+                    Span::styled("[", label_style),
                     Span::styled(
                         bar_fill(filled),
                         Style::default().fg(theme.cpu_color(usage)),
@@ -1113,7 +1133,7 @@ fn draw_gpu_bar(slots: &mut Slots, app: &App, area: Rect) {
         app,
         area,
         mode,
-        "GPU",
+        app.tr.meter_gpu,
         usage,
         gpu.meter_memory(),
         &app.gpu_history,
@@ -1139,7 +1159,7 @@ fn draw_npu_bar(slots: &mut Slots, app: &App, area: Rect) {
         app,
         area,
         mode,
-        "NPU",
+        app.tr.meter_npu,
         usage,
         npu.meter_memory(),
         &app.npu_history,
@@ -1230,7 +1250,8 @@ fn draw_uptime_info(slots: &mut Slots, app: &App, area: Rect) {
     slots.line(
         area,
         [
-            Span::styled("CPU: ", label_style),
+            Span::styled(app.tr.meter_cpu, label_style),
+            Span::styled(": ", label_style),
             Span::styled(
                 tenths_text(cpu_percent, 5, "%"),
                 Style::default()
@@ -1252,7 +1273,7 @@ fn draw_uptime_info(slots: &mut Slots, app: &App, area: Rect) {
     );
 }
 
-/// "Net[" / "Dsk[" style rate meter: two labelled `bytes/s` readings.
+/// `Net[…]` / `Dsk[…]` style rate meter: two labelled `bytes/s` readings.
 fn draw_rate_pair(
     slots: &mut Slots,
     app: &App,
@@ -1272,6 +1293,7 @@ fn draw_rate_pair(
         area,
         [
             Span::styled(label, label_style),
+            Span::styled("[", label_style),
             Span::styled(first.0, Style::default().fg(first.1)),
             Span::styled(bytes_text("", first.2, "/s "), value_style),
             Span::styled(second.0, Style::default().fg(second.1)),
@@ -1291,7 +1313,7 @@ fn draw_network_info(slots: &mut Slots, app: &App, area: Rect) {
         slots,
         app,
         area,
-        "Net[",
+        app.tr.meter_network,
         ("↓", theme.meter_value_ok, metrics.net_rx_rate),
         ("↑", theme.meter_value_warn, metrics.net_tx_rate),
     );
@@ -1306,9 +1328,17 @@ fn draw_disk_info(slots: &mut Slots, app: &App, area: Rect) {
         slots,
         app,
         area,
-        "Dsk[",
-        ("R:", theme.meter_value_ok, metrics.disk_read_rate),
-        ("W:", theme.memory_buffers, metrics.disk_write_rate),
+        app.tr.meter_disk,
+        (
+            app.tr.meter_disk_read,
+            theme.meter_value_ok,
+            metrics.disk_read_rate,
+        ),
+        (
+            app.tr.meter_disk_write,
+            theme.memory_buffers,
+            metrics.disk_write_rate,
+        ),
     );
 }
 
@@ -1335,7 +1365,8 @@ fn draw_battery_info(slots: &mut Slots, app: &App, area: Rect) {
         slots.line(
             area,
             [
-                Span::styled("Bat[", label_style),
+                Span::styled(app.tr.meter_battery, label_style),
+                Span::styled("[", label_style),
                 Span::styled(
                     status,
                     Style::default().fg(color).add_modifier(Modifier::BOLD),

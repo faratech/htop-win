@@ -44,7 +44,7 @@ pub static LANGUAGES: &[Language] = &[
         name: "简体中文",
         english_name: "Simplified Chinese",
         hint: "[按 F2 可切换为中文]",
-        sha256: "586a6c4da94e24440a3d403dd697597668e01a763dffc2d671f5f8faf88ed1c8",
+        sha256: "4398eb95e9b7e83376d23e9e5f2cb7af610787026bd88f58d676e4845c69216e",
     },
 ];
 
@@ -172,23 +172,42 @@ pub fn parse(bytes: &[u8]) -> Result<Pack, String> {
     let east_asian = ["zh", "ja", "ko"]
         .iter()
         .any(|language| tag.starts_with(language));
-    for (key, slot) in KEYS.iter().zip(strings.values_mut()) {
-        let Some(text) = entries.get(*key).and_then(json::Value::as_str) else {
-            problems.push(format!("{key}: not translated"));
-            continue;
-        };
-        match check(slot, text, east_asian) {
-            Ok(()) => *slot = Box::leak(text.into()),
-            Err(problem) => problems.push(format!("{key}: {problem}")),
+    // All text goes into one allocation that the table then points into.
+    let mut all = String::with_capacity(text.len());
+    let mut ends = Vec::with_capacity(KEYS.len());
+    let mut known = 0;
+    for (key, english) in KEYS.iter().zip(EN.values()) {
+        match entries.get(*key).and_then(json::Value::as_str) {
+            None => problems.push(format!("{key}: not translated")),
+            Some(text) => {
+                known += 1;
+                match check(key, english, text, east_asian) {
+                    Ok(()) => all.push_str(text),
+                    Err(problem) => problems.push(format!("{key}: {problem}")),
+                }
+            }
+        }
+        ends.push(all.len());
+    }
+    let mut rest: &'static str = Box::leak(all.into_boxed_str());
+    let mut start = 0;
+    for (slot, end) in strings.values_mut().iter_mut().zip(ends) {
+        let text;
+        (text, rest) = rest.split_at(end - start);
+        start = end;
+        if !text.is_empty() {
+            *slot = text;
         }
     }
-    let mut unknown: Vec<_> = entries
-        .keys()
-        .filter(|key| !KEYS.contains(&key.as_str()))
-        .map(|key| format!("{key}: no such string"))
-        .collect();
-    unknown.sort_unstable();
-    problems.append(&mut unknown);
+    if known < entries.len() {
+        let mut unknown: Vec<_> = entries
+            .keys()
+            .filter(|key| !KEYS.contains(&key.as_str()))
+            .map(|key| format!("{key}: no such string"))
+            .collect();
+        unknown.sort_unstable();
+        problems.append(&mut unknown);
+    }
     Ok(Pack {
         tag: tag.to_string(),
         strings,
@@ -196,10 +215,30 @@ pub fn parse(bytes: &[u8]) -> Result<Pack, String> {
     })
 }
 
+/// The most cells a string may take where a longer one would push the process
+/// table apart.
+fn max_cells(key: &str) -> usize {
+    match key.split('_').next() {
+        Some("col") => 9,
+        Some("class") => 6,
+        Some("cell") => 4,
+        _ => usize::MAX,
+    }
+}
+
 /// Can `text` stand in for `english`?
-fn check(english: &str, text: &str, east_asian: bool) -> Result<(), String> {
+fn check(key: &str, english: &str, text: &str, east_asian: bool) -> Result<(), String> {
+    use unicode_width::UnicodeWidthStr;
+
     if text.is_empty() {
         return Err("empty".into());
+    }
+    let max = max_cells(key);
+    if text.width() > max {
+        return Err(format!(
+            "{} cells wide, but only {max} fit there",
+            text.width()
+        ));
     }
     if text.trim() != text {
         return Err("starts or ends with a space".into());
@@ -243,14 +282,6 @@ fn is_ambiguous_width(ch: char) -> bool {
     ch.width() != ch.width_cjk()
 }
 
-/// A pack read from disk.
-pub struct Cached {
-    pub strings: &'static Strings,
-    /// It is the exact pack this version was released with. An older one still
-    /// works: strings added since then show in English.
-    pub current: bool,
-}
-
 fn cache_path(language: &Language) -> Option<PathBuf> {
     Some(
         Config::data_dir()?
@@ -259,14 +290,24 @@ fn cache_path(language: &Language) -> Option<PathBuf> {
     )
 }
 
-/// The downloaded copy of a language's pack, if there is a usable one.
-pub fn load_cached(language: &Language) -> Option<Cached> {
+/// The downloaded copy of a language's pack, if there is a usable one. It may
+/// be an older version's: strings added since then show in English.
+pub fn load_cached(language: &Language) -> Option<&'static Strings> {
+    if language.is_built_in() {
+        return Some(&EN);
+    }
     let bytes = std::fs::read(cache_path(language)?).ok()?;
     let pack = parse(&bytes).ok()?;
-    (pack.tag == language.tag).then(|| Cached {
-        strings: pack.strings,
-        current: sha256_hex(&bytes).as_deref() == Some(language.sha256),
-    })
+    (pack.tag == language.tag).then_some(pack.strings)
+}
+
+/// The downloaded copy is the exact pack this version was released with.
+pub fn is_current(language: &Language) -> bool {
+    cache_path(language)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| sha256_hex(&bytes))
+        .as_deref()
+        == Some(language.sha256)
 }
 
 /// Download a language's pack, check it and keep a copy. Blocks on the network.
@@ -411,8 +452,10 @@ mod tests {
             r#""key_help":"帮助","key_quit":"","key_kill":" 终止","suspend_done":"已挂起",
                "resume_done":"已恢复 {1}","kill_pid":"P\u001b[2J","kill_name":"a\nb",
                "kill_command":"\u202egnp","yes":"是…","no":"否，","setup_irix_mode":"N×100%",
-               "help_tag_note":"一\n二","made_up":"x""#,
+               "help_tag_note":"一\n二","made_up":"x","col_priority":"优先级",
+               "col_user":"用户名称列","class_high":"非常高级","cell_running":"运行中""#,
         );
+        assert_eq!(pack.strings.col_priority, "优先级");
         assert_eq!(pack.strings.key_help, "帮助");
         assert_eq!(pack.strings.no, "否，");
         assert_eq!(pack.strings.setup_irix_mode, "N×100%");
@@ -426,6 +469,9 @@ mod tests {
             ("kill_name", pack.strings.kill_name, EN.kill_name),
             ("kill_command", pack.strings.kill_command, EN.kill_command),
             ("yes", pack.strings.yes, EN.yes),
+            ("col_user", pack.strings.col_user, EN.col_user),
+            ("class_high", pack.strings.class_high, EN.class_high),
+            ("cell_running", pack.strings.cell_running, EN.cell_running),
             ("title_help", pack.strings.title_help, EN.title_help),
         ] {
             assert_eq!(shown, english, "{key}");

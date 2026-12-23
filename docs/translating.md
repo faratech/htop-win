@@ -28,16 +28,29 @@ htop-win has English built in. Every other language is a text file in
   Manager.
 - Keep `{0}`, `{1}` and so on. They are replaced by names and numbers, and may
   appear in a different order.
-- Function key labels (`key_…`) should fit in 6 columns: 6 letters, or 3 Chinese,
-  Japanese or Korean characters.
+- Some places have little room. A letter takes one column on the screen, a Chinese,
+  Japanese or Korean character two:
+
+  | Names starting with | Used for | Columns |
+  |---|---|---|
+  | `key_` | function key labels | 6 at best, cut after 12 |
+  | `meter_` | tags such as `Mem[` | as few as possible |
+  | `col_` | process table headings | 9 at most |
+  | `class_` | priority classes in the table | 6 at most |
+  | `cell_` | process states in the table | 4 at most |
+
+  Longer `col_`, `class_` and `cell_` texts are not used, and show in English.
 - `key_raise_priority` is "Nice -" in English, which **raises** the priority.
   Translate what it does. `key_lower_priority` is the opposite.
 - No spaces at the start or end. Break lines (`\n`) only where English does.
 - In Chinese, Japanese and Korean, avoid `…`, `·`, `—`, `“` and `”`. Depending on the
   font they take one or two columns, which shifts the rest of the line.
 
-Column names (`PID`, `CPU%`), meter names (`Mem`, `Swp`), key names, `--help` and
-Windows' own error messages are not translated.
+- The help screen names tabs, columns and menu items. Write them exactly as you
+  translated them.
+
+Process and user names, key names, units (`43.6G`, `1d 11h`), the column names that
+`--sort` takes, and technical error details are the same in every language.
 
 ## Add a language
 

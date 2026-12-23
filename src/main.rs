@@ -16,7 +16,7 @@ use terminal::{CrosstermBackend, Terminal};
 
 use app::App;
 use config::Config;
-use htop_win::i18n::{LANGUAGES, Language, Strings, fill, pack};
+use htop_win::i18n::{EN, LANGUAGES, Language, Strings, fill, pack};
 
 /// Command-line arguments (parsed with lightweight lexopt)
 #[derive(Debug, Default)]
@@ -163,39 +163,63 @@ fn parse_args() -> Result<Args, lexopt::Error> {
     Ok(args)
 }
 
-fn print_help() {
+fn print_help(tr: &Strings) {
     println!("htop-win {}", env!("CARGO_PKG_VERSION"));
-    println!("Interactive process viewer for Windows\n");
-    println!("USAGE: htop-win [OPTIONS]\n");
-    println!("OPTIONS:");
-    println!("  -d, --delay <MS>             Refresh rate in milliseconds (default: 1500)");
-    println!("  -u, --user <USER>            Show only processes owned by USER");
-    println!("  -t, --tree                   Start in tree view mode");
-    println!("  -s, --sort <COLUMN>          Sort by any column (alias: --sort-key; use -s help)");
-    println!("  -M, --no-mouse               Disable mouse support");
-    println!("  -C, --no-color               Use monochrome mode");
-    println!("  -p, --pid <PID,...>          Show only specific PIDs (comma-separated)");
-    println!("  -F, --filter <FILTER>        Initial filter pattern (supports regex)");
-    println!("  -n, --max-iterations <N>     Exit after N updates (alias: --iterations)");
-    println!("      --no-meters              Hide header meters");
-    println!("      --benchmark[=<N>]        Run N iterations (default 20) and print timing stats");
-    println!("                               (refresh 10 ms unless -d is given)");
-    println!("      --benchmark-iterations <N>  Alias with a separate iteration value");
-    println!("      --readonly               Disable process mutation operations");
-    println!("      --lang <LANGUAGE>        UI language for this run (use --lang help to list;");
-    println!("                               a .json file tests a language pack)");
-    println!("      --inefficient            Disable Efficiency Mode (run at normal priority)");
-    println!(
-        "  -H, --highlight-changes <S>  Highlight process changes (seconds; alias: --highlight)"
-    );
-    println!("      --install                Install for the current user and add it to PATH");
-    println!("      --update                 Check for updates and install if available");
-    println!("      --no-auto-update         Disable automatic background updates");
-    println!("  -f, --force                  Force install/update even if same version");
-    println!("      --gpu-debug              Print GPU/NPU adapter diagnostics and exit");
-    println!("      --cpu-debug              Print CPU / processor-group diagnostics and exit");
-    println!("  -h, --help                   Print help");
-    println!("  -V, --version                Print version");
+    println!("{}\n", tr.cli_about);
+    println!("{}\n", tr.cli_usage);
+    println!("{}", tr.cli_options);
+    for (option, text) in [
+        ("  -d, --delay <MS>", tr.cli_delay),
+        ("  -u, --user <USER>", tr.cli_user),
+        ("  -t, --tree", tr.cli_tree),
+        ("  -s, --sort <COLUMN>", tr.cli_sort),
+        ("  -M, --no-mouse", tr.cli_no_mouse),
+        ("  -C, --no-color", tr.cli_no_color),
+        ("  -p, --pid <PID,...>", tr.cli_pid),
+        ("  -F, --filter <FILTER>", tr.cli_filter),
+        ("  -n, --max-iterations <N>", tr.cli_iterations),
+        ("      --no-meters", tr.cli_no_meters),
+        ("      --benchmark[=<N>]", tr.cli_benchmark),
+        ("      --benchmark-iterations <N>", tr.cli_benchmark_alias),
+        ("      --readonly", tr.cli_readonly),
+        ("      --lang <LANGUAGE>", tr.cli_lang),
+        ("      --inefficient", tr.cli_inefficient),
+        ("  -H, --highlight-changes <S>", tr.cli_highlight),
+        ("      --install", tr.cli_install),
+        ("      --update", tr.cli_update),
+        ("      --no-auto-update", tr.cli_no_auto_update),
+        ("  -f, --force", tr.cli_force),
+        ("      --gpu-debug", tr.cli_gpu_debug),
+        ("      --cpu-debug", tr.cli_cpu_debug),
+        ("  -h, --help", tr.cli_help),
+        ("  -V, --version", tr.cli_version),
+    ] {
+        for (index, line) in text.lines().enumerate() {
+            let option = if index == 0 { option } else { "" };
+            println!("{option:<29}  {line}");
+        }
+    }
+}
+
+/// The language for `--help`: the one the UI would start in. A pack that is
+/// not on disk is not downloaded for it.
+fn help_strings(args: &Args) -> &'static Strings {
+    use std::io::IsTerminal;
+
+    // Whatever reads a pipe may not expect UTF-8.
+    if !io::stdout().is_terminal() {
+        return &EN;
+    }
+    match args.lang.as_deref().map(parse_lang) {
+        Some(Ok(Some(LangArg::File(_, strings)))) => Some(strings),
+        Some(Ok(Some(LangArg::Language(language)))) => pack::load_cached(language),
+        Some(_) => None,
+        None => config::Config::load()
+            .language
+            .and_then(|tag| Language::from_tag(&tag))
+            .and_then(pack::load_cached),
+    }
+    .unwrap_or(&EN)
 }
 
 /// What `--lang` asked for.
@@ -602,7 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if args.help {
-        print_help();
+        print_help(help_strings(&args));
         return Ok(());
     }
 

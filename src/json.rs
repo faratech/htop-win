@@ -168,9 +168,12 @@ impl<'a> Parser<'a> {
                         _ => return None,
                     }
                 }
-                c => {
-                    result.push(c);
-                    self.advance();
+                _ => {
+                    // Everything up to the next quote or escape at once.
+                    let rest = &self.input[self.pos..];
+                    let run = rest.find(['"', '\\']).unwrap_or(rest.len());
+                    result.push_str(&rest[..run]);
+                    self.pos += run;
                 }
             }
         }

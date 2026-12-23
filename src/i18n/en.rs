@@ -68,11 +68,13 @@ strings! {
     key_suspend = "Suspend",
     key_resume = "Resume",
     key_reset = "Reset",
+    // Applies the chosen priority.
     key_set = "Set",
     key_close = "Close",
     key_scroll = "Scroll",
     key_back = "Back",
     key_toggle = "Toggle",
+    // Moves a column left or right in the table; nothing to do with sorting.
     key_order = "Order",
     key_all = "All",
     key_none = "None",
@@ -94,6 +96,7 @@ strings! {
     label_search = "Search:",
 
     // Header
+    // Number of processes, then of threads.
     meter_tasks = "Tasks:",
     meter_threads = "thr",
     meter_running = "{0} running",
@@ -101,6 +104,78 @@ strings! {
     meter_uptime_day = "{0} day, {1}",
     meter_uptime_days = "{0} days, {1}",
     meter_host = "Host:",
+    // Tags in front of a meter's bar or value: the shorter, the longer the bar.
+    meter_cpu = "CPU",
+    meter_memory = "Mem",
+    meter_swap = "Swp",
+    meter_gpu = "GPU",
+    meter_npu = "NPU",
+    meter_network = "Net",
+    meter_disk = "Dsk",
+    meter_battery = "Bat",
+    // Disk bytes per second, read and written.
+    meter_disk_read = "R:",
+    meter_disk_write = "W:",
+
+    // Names of the two built-in screen tabs
+    tab_main = "Main",
+    tab_io = "I/O",
+
+    // Process table headings, at most 9 cells. A heading wider than the values
+    // widens its column, at the cost of the command column.
+    col_pid = "PID",
+    col_ppid = "PPID",
+    col_user = "USER",
+    col_priority = "PRI",
+    col_class = "CLASS",
+    col_threads = "THR",
+    col_virtual = "VIRT",
+    // Physical memory in use: Windows' "working set".
+    col_resident = "RES",
+    col_shared = "SHR",
+    col_status = "S",
+    col_cpu = "CPU%",
+    col_memory = "MEM%",
+    // CPU time used so far.
+    col_time = "TIME+",
+    // When the process started.
+    col_start = "START",
+    col_command = "Command",
+    // Runs with administrator rights.
+    col_elevated = "ELEV",
+    // Processor architecture.
+    col_arch = "ARCH",
+    // Windows efficiency mode.
+    col_efficiency = "ECO",
+    col_handles = "HNDL",
+    // Bytes read and written: both per second, then each per second, then in total.
+    col_io_rate = "IO_RATE",
+    col_io_read_rate = "IO_R/s",
+    col_io_write_rate = "IO_W/s",
+    col_io_read = "IO_RD",
+    col_io_write = "IO_WR",
+    col_gpu = "GPU%",
+    col_gpu_memory = "GPU-MEM",
+    col_npu = "NPU%",
+    col_npu_memory = "NPU-MEM",
+
+    // Priority classes in the process table, at most 6 cells
+    class_idle = "Idle",
+    class_below_normal = "BelowN",
+    class_normal = "Normal",
+    class_above_normal = "AboveN",
+    class_high = "High",
+    class_realtime = "Rltm",
+
+    // Process states in the process table, at most 4 cells. English uses the
+    // letters of Unix `top`; the state_ strings below spell them out.
+    cell_running = "R",
+    cell_sleeping = "S",
+    cell_disk_wait = "D",
+    cell_idle = "I",
+    cell_zombie = "Z",
+    cell_stopped = "T",
+    cell_unknown = "?",
 
     // Dialog titles
     title_help = "Help",
@@ -186,6 +261,15 @@ strings! {
     mode_text = "Text",
     mode_graph = "Graph",
     mode_hidden = "Hidden",
+    scheme_default = "Default",
+    scheme_monochrome = "Monochrome",
+    scheme_black_on_white = "Black on White",
+    scheme_light_terminal = "Light Terminal",
+    scheme_midnight = "Midnight",
+    scheme_blacknight = "Blacknight",
+    // For terminals that show gray wrongly.
+    scheme_broken_gray = "Broken Gray",
+    scheme_nord = "Nord",
     gpu_auto = "Auto",
     gpu_auto_long = "Auto (most VRAM)",
     columns_hint = "Shift+↑↓ to reorder",
@@ -231,6 +315,8 @@ strings! {
     info_hint = "Esc/q close   ↑/↓ PgUp/PgDn scroll",
     state_running = "Running",
     state_sleeping = "Sleeping",
+    // Waiting for Windows to read memory back from disk.
+    state_disk_wait = "Waiting for disk",
     state_idle = "Idle",
     state_zombie = "Zombie",
     state_stopped = "Stopped",
@@ -268,6 +354,7 @@ strings! {
     resume_failed = "Failed to resume {0} ({1}): {2}",
     resume_done = "Resumed {0}",
     resume_done_many = "Resumed {0} processes",
+    // {0} is a process ID here.
     priority_failed = "Failed to set priority for {0}: {1}",
     priority_done = "Priority set to {0} for {1}",
     priority_done_many = "Priority set to {0} for {1} processes",
@@ -292,6 +379,7 @@ strings! {
     cpu_mode_irix = "CPU%: Irix mode (100% per core)",
     cpu_mode_solaris = "CPU%: Solaris mode (100% total)",
     location_unavailable = "Cannot open location for '{0}': path unavailable (access denied or system process)",
+    // Stands in for the name in the message above.
     location_no_process = "process",
     location_missing = "Path not found on disk: {0}",
     location_not_local = "Not opening {0}: not a plain path on a local disk (y copies the path)",
@@ -314,6 +402,7 @@ strings! {
     help_navigation = "NAVIGATION",
     help_next_tab = "Switch to next screen tab (Main / I/O)",
     help_previous_tab = "Switch to previous screen tab",
+    // Selects another process; the processes themselves stay where they are.
     help_move = "Move selection up/down",
     help_focus = "Navigate within focused region",
     help_activate = "Activate focused element",
@@ -420,4 +509,33 @@ strings! {
 
     help_general = "GENERAL",
     help_escape = "Close dialog / cancel operation",
+
+    // `--help`. A line after a `\n` continues below the first.
+    cli_about = "Interactive process viewer for Windows",
+    cli_usage = "USAGE: htop-win [OPTIONS]",
+    cli_options = "OPTIONS:",
+    cli_delay = "Refresh rate in milliseconds (default: 1500)",
+    cli_user = "Show only processes owned by USER",
+    cli_tree = "Start in tree view mode",
+    cli_sort = "Sort by any column (alias: --sort-key; use -s help)",
+    cli_no_mouse = "Disable mouse support",
+    cli_no_color = "Use monochrome mode",
+    cli_pid = "Show only specific PIDs (comma-separated)",
+    cli_filter = "Initial filter pattern (supports regex)",
+    cli_iterations = "Exit after N updates (alias: --iterations)",
+    cli_no_meters = "Hide header meters",
+    cli_benchmark = "Run N iterations (default 20) and print timing stats\n(refresh 10 ms unless -d is given)",
+    cli_benchmark_alias = "Alias with a separate iteration value",
+    cli_readonly = "Disable process mutation operations",
+    cli_lang = "UI language for this run (use --lang help to list;\na .json file tests a language pack)",
+    cli_inefficient = "Disable Efficiency Mode (run at normal priority)",
+    cli_highlight = "Highlight process changes (seconds; alias: --highlight)",
+    cli_install = "Install for the current user and add it to PATH",
+    cli_update = "Check for updates and install if available",
+    cli_no_auto_update = "Disable automatic background updates",
+    cli_force = "Force install/update even if same version",
+    cli_gpu_debug = "Print GPU/NPU adapter diagnostics and exit",
+    cli_cpu_debug = "Print CPU / processor-group diagnostics and exit",
+    cli_help = "Print help",
+    cli_version = "Print version",
 }

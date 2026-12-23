@@ -1,7 +1,7 @@
 use crate::terminal::{Frame, Line, Modifier, Rect, Span, Style};
 
 use super::push_cells;
-use super::text_pool::{pooled_fmt, pooled_str, pooled_string, recycle_spans};
+use super::text_pool::{pooled_fmt, pooled_spans, pooled_str, pooled_string, recycle_span_vec};
 use crate::app::{App, DialogState, FocusRegion};
 use crate::i18n::fill;
 
@@ -34,7 +34,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut key_index = 0usize;
 
     // htop style: F1Help  F2Setup (key is black on cyan, label is white, no space between)
-    let mut spans = Vec::with_capacity(function_keys.len() * 3);
+    let mut spans = pooled_spans();
     for (key_num, key_str, label) in &function_keys {
         if key_str.is_empty() {
             // Empty key/label pair — fill with blanks sized to match other slots
@@ -92,17 +92,17 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let mut line = Line::from(spans);
+    let line = Line::from(spans);
     let background = Style::default().bg(theme.background);
     frame.paint_line(area, &line, background);
-    recycle_spans(&mut line.spans);
+    recycle_span_vec(line.spans);
 
     // Second line: filter/search status
     if area.height > 1 {
         let status_area = Rect::new(area.x, area.y + 1, area.width, 1);
-        let mut status_line = Line::from(build_status_line(app));
+        let status_line = Line::from(build_status_line(app));
         frame.paint_line(status_area, &status_line, background);
-        recycle_spans(&mut status_line.spans);
+        recycle_span_vec(status_line.spans);
     }
 }
 
@@ -235,7 +235,7 @@ fn get_function_keys_with_num(app: &App) -> [KeySlot; 10] {
 fn build_status_line(app: &App) -> Vec<Span<'static>> {
     use std::time::Duration;
 
-    let mut spans = Vec::new();
+    let mut spans = pooled_spans();
     let theme = &app.theme;
     let tr = app.tr;
 
@@ -377,7 +377,7 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
                 tr.status_sort,
                 &[&format_args!(
                     "{}{}",
-                    app.sort_column.name(),
+                    app.sort_column.label(tr),
                     if app.sort_ascending { "↑" } else { "↓" }
                 )]
             )

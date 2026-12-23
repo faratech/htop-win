@@ -9,12 +9,17 @@ use std::cell::RefCell;
 thread_local! {
     /// Recycled span strings (cleared, capacity kept).
     static STRING_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Recycled, empty span vectors.
+    static SPANS_POOL: RefCell<Vec<Vec<Span<'static>>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Pop a cleared string from the pool (or start a fresh one).
 pub(super) fn pooled_string() -> String {
     STRING_POOL.with(|pool| {
-        let mut s = pool.borrow_mut().pop().unwrap_or_default();
+        let mut s = pool
+            .borrow_mut()
+            .pop()
+            .unwrap_or_else(|| String::with_capacity(NEW_STRING_CAP));
         s.clear();
         s
     })
@@ -34,6 +39,9 @@ pub(super) fn pooled_str(text: &str) -> String {
     s
 }
 
+/// Room for nearly any span, so a string pooled after a short one does not
+/// have to grow when a longer one reuses it.
+const NEW_STRING_CAP: usize = 64;
 /// Maximum number of pooled strings retained per thread.
 const MAX_POOL_LEN: usize = 256;
 /// Drop unusually large strings instead of pinning their heap allocation forever.
@@ -53,6 +61,17 @@ pub(super) fn recycle_spans(spans: &mut Vec<Span<'_>>) {
             }
         }
     });
+}
+
+/// Pop an empty span vector from the pool (or start a fresh one).
+pub(super) fn pooled_spans<'a>() -> Vec<Span<'a>> {
+    recycle_vec(SPANS_POOL.with(|pool| pool.borrow_mut().pop().unwrap_or_default()))
+}
+
+/// Hand a painted span vector back, and its spans' owned strings with it.
+pub(super) fn recycle_span_vec(mut spans: Vec<Span<'_>>) {
+    recycle_spans(&mut spans);
+    SPANS_POOL.with(|pool| pool.borrow_mut().push(recycle_vec(spans)));
 }
 
 /// Reuse an emptied vector's allocation for elements of another lifetime:

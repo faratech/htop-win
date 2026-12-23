@@ -118,8 +118,9 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
   cache key. `RowSeg` takes a span slice, so callers can paint from a shared buffer (see
   `process_list::paint_table_row` and `header::paint_slots`).
 - Overlays render normally with widgets. Rows they touch repaint on the next frame automatically.
-- Keep frames allocation-free: owned span text comes from `ui::text_pool` (`pooled_fmt`, then
-  `recycle_spans` after painting). Prefer fixed-size span arrays or reused buffers over a `Vec` per line.
+- Keep frames allocation-free: owned span text and span vectors come from `ui::text_pool` (`pooled_fmt`,
+  `pooled_spans`, then `recycle_span_vec` after painting). Prefer fixed-size span arrays or reused
+  buffers over a `Vec` per line.
 
 ### Event Loop (main.rs)
 - Input first: drain crossterm with `event::poll(Duration::ZERO)`, then block on
@@ -155,10 +156,19 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
 - Only English is in the exe. F2 -> Language downloads `lang/<tag>.json` **at the tag of the running
   version**, accepts it only if it matches the pinned hash, and caches it in `%APPDATA%\htop-win\lang`.
   A pack change therefore reaches users with the next release. Nothing is downloaded until a language is chosen.
-- Not translated: column names, CLASS/status cells, meter tags (`Mem[`), color scheme names, `--help`,
-  installer/benchmark/debug output, and low-level error detail.
+- Display names and identifiers are separate. Draw `SortColumn::label(tr)`, `ScreenTab::title(tr)` and
+  `ColorScheme::name(tr)`; config.json and `--sort` keep the English `SortColumn::name()`, `ScreenTab::name`
+  and `ColorScheme::as_str()`.
+- Not translated: process/user names, key names, units, `--sort` names, installer/benchmark/debug output,
+  and low-level error detail. `--help` is translated on a console only; a pipe gets English.
+- `col_*`, `class_*` and `cell_*` have a maximum width (`pack::max_cells`); wider ones show in English.
+  `process_list::place_columns` gives a heading longer than its values only room that is to spare.
 - Measure text in terminal cells, not `chars().count()` or `{:<n}`: use `ui::pad_cells`,
   `ui::push_cells`, `dialogs::dialog_width`. A Chinese character takes two cells.
+- Borrow translated text (`Span::raw(tr.x)`), never copy it; `fill` and `pad_cells` write into the
+  final string. `tests/draw_allocations.rs` fails if a steady main screen allocates in any language.
+- Nothing but reading and parsing the pack (~0.3 ms) may happen before the first frame. Its hash is
+  checked afterwards, on the refresh thread.
 - `tests/i18n_render.rs` renders the UI in Chinese. Translator guide: `docs/translating.md`.
 
 ### Render Verification

@@ -4,6 +4,7 @@ use crate::system::{ProcessIdentity, ProcessInfo, SystemMetrics};
 use crate::terminal::Rect;
 use crate::ui::colors::Theme;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 // ============================================================================
@@ -99,15 +100,15 @@ impl WindowsPriorityClass {
         }
     }
 
-    /// Short display name for column display (max 6 chars)
-    pub fn short_name(&self) -> &'static str {
+    /// Short display name for the process table (max 6 cells)
+    pub fn short_name(&self, tr: &Strings) -> &'static str {
         match self {
-            WindowsPriorityClass::Idle => "Idle",
-            WindowsPriorityClass::BelowNormal => "BelowN",
-            WindowsPriorityClass::Normal => "Normal",
-            WindowsPriorityClass::AboveNormal => "AboveN",
-            WindowsPriorityClass::High => "High",
-            WindowsPriorityClass::Realtime => "Rltm",
+            WindowsPriorityClass::Idle => tr.class_idle,
+            WindowsPriorityClass::BelowNormal => tr.class_below_normal,
+            WindowsPriorityClass::Normal => tr.class_normal,
+            WindowsPriorityClass::AboveNormal => tr.class_above_normal,
+            WindowsPriorityClass::High => tr.class_high,
+            WindowsPriorityClass::Realtime => tr.class_realtime,
         }
     }
 
@@ -181,9 +182,9 @@ impl UIRegion {
 }
 
 /// Bounds of a single column in the process list header
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ColumnBounds {
-    pub column: Option<SortColumn>,
+    pub column: SortColumn,
     pub x: u16,
     pub width: u16,
 }
@@ -286,12 +287,12 @@ impl UIBounds {
             let is_last = i == self.columns.len() - 1;
             if is_last {
                 if x >= col.x {
-                    return col.column;
+                    return Some(col.column);
                 }
             } else {
                 let col_end = col.x.saturating_add(col.width);
                 if x >= col.x && x < col_end {
-                    return col.column;
+                    return Some(col.column);
                 }
             }
         }
@@ -445,6 +446,41 @@ impl SortColumn {
         }
     }
 
+    /// The heading shown for this column in the current language.
+    pub fn label(&self, tr: &Strings) -> &'static str {
+        match self {
+            SortColumn::Pid => tr.col_pid,
+            SortColumn::PPid => tr.col_ppid,
+            SortColumn::User => tr.col_user,
+            SortColumn::Priority => tr.col_priority,
+            SortColumn::PriorityClass => tr.col_class,
+            SortColumn::Threads => tr.col_threads,
+            SortColumn::Virt => tr.col_virtual,
+            SortColumn::Res => tr.col_resident,
+            SortColumn::Shr => tr.col_shared,
+            SortColumn::Status => tr.col_status,
+            SortColumn::Cpu => tr.col_cpu,
+            SortColumn::Mem => tr.col_memory,
+            SortColumn::Time => tr.col_time,
+            SortColumn::StartTime => tr.col_start,
+            SortColumn::Command => tr.col_command,
+            SortColumn::Elevated => tr.col_elevated,
+            SortColumn::Arch => tr.col_arch,
+            SortColumn::Efficiency => tr.col_efficiency,
+            SortColumn::HandleCount => tr.col_handles,
+            SortColumn::IoRate => tr.col_io_rate,
+            SortColumn::IoReadRate => tr.col_io_read_rate,
+            SortColumn::IoWriteRate => tr.col_io_write_rate,
+            SortColumn::IoRead => tr.col_io_read,
+            SortColumn::IoWrite => tr.col_io_write,
+            SortColumn::Gpu => tr.col_gpu,
+            SortColumn::GpuMem => tr.col_gpu_memory,
+            SortColumn::Npu => tr.col_npu,
+            SortColumn::NpuMem => tr.col_npu_memory,
+        }
+    }
+
+    /// The column's identifier in config.json and `--sort`: never translated.
     pub fn name(&self) -> &'static str {
         match self {
             SortColumn::Pid => "PID",
@@ -514,7 +550,7 @@ impl SortColumn {
         }
     }
 
-    /// Get the display width for this column (must match ui/process_list.rs column_width)
+    /// The width this column's values need.
     pub fn width(&self) -> u16 {
         match self {
             SortColumn::Pid => 7,
@@ -579,6 +615,16 @@ impl ScreenTab {
             .collect(),
             sort_column: SortColumn::IoRate,
             sort_ascending: false,
+        }
+    }
+
+    /// The tab's name as shown. Only the built-in names are translated: any
+    /// other is one the user wrote into config.json.
+    pub fn title<'a>(&'a self, tr: &Strings) -> &'a str {
+        match self.name.as_str() {
+            "Main" => tr.tab_main,
+            "I/O" => tr.tab_io,
+            name => name,
         }
     }
 }
@@ -1646,15 +1692,7 @@ impl App {
     /// Switch to `language`, downloading its pack first if there is no copy.
     fn use_language(&mut self, language: &'static Language, save: bool) {
         self.language_download = None; // a newer choice replaces a pending one
-        let cached = if language.is_built_in() {
-            Some(pack::Cached {
-                strings: &EN,
-                current: true,
-            })
-        } else {
-            pack::load_cached(language)
-        };
-        let Some(cached) = cached else {
+        let Some(strings) = pack::load_cached(language) else {
             self.status_message = Some((
                 fill(self.tr.language_downloading, &[&language.name]).to_string(),
                 Instant::now(),
@@ -1667,10 +1705,10 @@ impl App {
             });
             return;
         };
-        self.set_language(language, cached.strings, save);
-        // An older version's pack: fetch this version's, unless that would be
-        // a background update the user turned off.
-        if !cached.current && (save || self.config.auto_update) {
+        self.set_language(language, strings, save);
+        // If it is an older version's pack, fetch this version's, unless that
+        // would be a background update the user turned off.
+        if !language.is_built_in() && (save || self.config.auto_update) {
             self.language_download = Some(LanguageDownload {
                 language,
                 refresh: true,
@@ -1716,20 +1754,32 @@ impl App {
         let Some(download) = &mut self.language_download else {
             return false;
         };
-        let language = download.language;
+        let (language, refresh) = (download.language, download.refresh);
         let Some(receiver) = &download.result else {
+            // Nobody waits for a refresh, so it must not delay the first frame.
+            if refresh && self.iteration_count == 0 {
+                return false;
+            }
             let (sender, receiver) = std::sync::mpsc::channel();
             download.result = Some(receiver);
             std::thread::spawn(move || {
+                if refresh && pack::is_current(language) {
+                    return;
+                }
                 let _ = sender.send(pack::download(language));
                 wake();
             });
             return false;
         };
-        let Ok(result) = receiver.try_recv() else {
-            return false;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.language_download = None; // the copy was current
+                return false;
+            }
         };
-        let (refresh, save) = (download.refresh, download.save);
+        let save = download.save;
         self.language_download = None;
         match result {
             Ok(strings) => self.set_language(language, strings, save),
@@ -5723,6 +5773,22 @@ mod tests {
         sender.send(Err("offline".into())).unwrap();
         assert!(!app.poll_language(|| {}));
         assert!(app.last_error.is_none());
+
+        // So does finding that the copy on disk is this version's.
+        let (mut app, sender) = app_awaiting_pack(true);
+        drop(sender);
+        assert!(!app.poll_language(|| {}));
+        assert!(app.language_download.is_none() && app.last_error.is_none());
+    }
+
+    #[test]
+    fn a_language_refresh_waits_for_the_first_frame() {
+        let (mut app, _) = app_awaiting_pack(true);
+        app.language_download.as_mut().unwrap().result = None;
+        assert!(!app.poll_language(|| {}));
+        let refresh = app.language_download.as_ref().unwrap();
+        assert!(refresh.result.is_none(), "started before the first frame");
+        assert!(!app.is_downloading_language(), "nobody waits for it");
     }
 
     #[test]
