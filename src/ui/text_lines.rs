@@ -136,7 +136,7 @@ fn range_in(text: &str, part: &str) -> Range<usize> {
 /// indentation and hard-splitting words longer than the available width
 /// (e.g. long unbroken paths). `line` gets the indentation and the text of
 /// each resulting line, both slices of `text`.
-fn wrap_text<'a>(text: &'a str, width: usize, mut line: impl FnMut(&'a str, &'a str)) {
+pub(super) fn wrap_text<'a>(text: &'a str, width: usize, mut line: impl FnMut(&'a str, &'a str)) {
     if width == 0 || text.width() <= width {
         return line(&text[..0], text);
     }
@@ -147,14 +147,16 @@ fn wrap_text<'a>(text: &'a str, width: usize, mut line: impl FnMut(&'a str, &'a 
     let indent = &text[..text.len() - body.len()];
     let avail = width.saturating_sub(indent.width()).max(1);
 
+    // French puts a space before `:` and `?` that must not end a line there.
+    let breaks = |c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{202f}');
     // The line being filled is body[start..end], `used` cells wide.
     let (mut start, mut end, mut used) = (0, 0, 0);
     while end < body.len() {
         // The next word, or the next run of spaces.
         let rest = &body[end..];
-        let is_space = rest.starts_with(char::is_whitespace);
+        let is_space = rest.starts_with(breaks);
         let word = rest
-            .find(|c: char| c.is_whitespace() != is_space)
+            .find(|c: char| breaks(c) != is_space)
             .map_or(rest, |len| &rest[..len]);
         let word_width = word.width();
         if used > 0 && used + word_width > avail {
@@ -210,6 +212,10 @@ mod tests {
     #[test]
     fn wrap_text_wraps_at_word_boundaries() {
         assert_eq!(wrap_text("foo bar baz", 7), vec!["foo bar", " baz"]);
+        assert_eq!(
+            wrap_text("a foo\u{a0}: b", 6),
+            vec!["a ", "foo\u{a0}: ", "b"]
+        );
     }
 
     #[test]

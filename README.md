@@ -93,7 +93,7 @@ A dedicated tab focused on disk I/O activity:
 - **8 color themes**: Default, Monochrome, Light Terminal, Midnight, Nord, and more
 - **Configurable columns**: Show/hide and reorder any column, saved per-tab
 - **Adjustable refresh rate**: 100ms to 5 seconds
-- **Languages**: English, and Simplified Chinese (简体中文) as a small download when you pick it in `F2` → Language. [More translations are welcome](docs/translating.md)
+- **Languages**: English, plus Deutsch, Español, Français, Italiano, 日本語, 한국어, Polski, Português (Brasil), Русский, Türkçe, 简体中文 and 繁體中文, each a small download when you pick it in `F2` → Language. [Corrections and more translations are welcome](docs/translating.md)
 - **Persistent settings**: Configuration saved to `%APPDATA%\htop-win\config`
 
 ---

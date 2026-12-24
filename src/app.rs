@@ -5732,6 +5732,10 @@ mod tests {
         assert!(err.contains("access denied or system process"));
     }
 
+    fn chinese() -> &'static Language {
+        Language::from_tag("zh-Hans").unwrap()
+    }
+
     /// An app waiting for a pack, and the download thread's end of the channel.
     fn app_awaiting_pack(
         refresh: bool,
@@ -5742,7 +5746,7 @@ mod tests {
         let mut app = App::new(Config::default());
         let (sender, receiver) = std::sync::mpsc::channel();
         app.language_download = Some(LanguageDownload {
-            language: &LANGUAGES[1],
+            language: chinese(),
             refresh,
             save: false,
             result: Some(receiver),
@@ -5761,7 +5765,7 @@ mod tests {
         strings.key_help = "帮助";
         sender.send(Ok(Box::leak(Box::new(strings)))).unwrap();
         assert!(app.poll_language(|| {}));
-        assert_eq!(app.language, &LANGUAGES[1]);
+        assert_eq!(app.language, chinese());
         assert_eq!(app.tr.key_help, "帮助");
         assert!(app.language_download.is_none());
         assert_eq!(app.config.language, None, "--lang is not saved");
@@ -5807,7 +5811,7 @@ mod tests {
         app.status_message = Some((EN.owners_loading.to_string(), Instant::now()));
         let mut strings = EN;
         strings.owners_loading = "正在加载";
-        app.set_language(&LANGUAGES[1], Box::leak(Box::new(strings)), false);
+        app.set_language(chinese(), Box::leak(Box::new(strings)), false);
         assert_eq!(app.status_message.as_ref().unwrap().0, "正在加载");
         app.cancel_pending_user_select();
         assert!(app.status_message.is_none());

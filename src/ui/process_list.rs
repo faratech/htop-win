@@ -4,6 +4,7 @@ use crate::app::{App, ColumnBounds, SortColumn, WindowsPriorityClass};
 use crate::i18n::Strings;
 use crate::system::ProcessArch;
 use crate::ui::colors::Theme;
+use std::fmt::Write as _;
 use unicode_width::UnicodeWidthStr;
 
 use super::text_pool::{
@@ -170,17 +171,26 @@ fn push_bytes_colored(
 
     // Fast path: uniform color (selected or no highlighting)
     if is_selected || !highlight_large_numbers {
-        let text = if bytes >= TB {
-            fmt_scaled_bytes!(bytes, 40, "T")
-        } else if bytes >= GB {
-            fmt_scaled_bytes!(bytes, 30, "G")
-        } else if bytes >= MB {
-            fmt_scaled_bytes!(bytes, 20, "M")
-        } else if bytes >= KB {
-            fmt_scaled_bytes!(bytes, 10, "K")
-        } else {
-            pfmt!("{}B", bytes)
+        let (unit, power) = match bytes {
+            TB.. => ("T", 40),
+            GB.. => ("G", 30),
+            MB.. => ("M", 20),
+            KB.. => ("K", 10),
+            _ => ("B", 0),
         };
+        let mut text = pooled_string();
+        if power == 0 {
+            let _ = write!(text, "{bytes}");
+        } else {
+            crate::numfmt::scaled_bytes_into(&mut text, bytes, power);
+            // From 10 up, a narrow column gets whole units ("1023M" for
+            // "1023.0M"), like the multi-color path below.
+            if text.len() + 1 > pad_width && bytes >> power >= 10 {
+                text.clear();
+                let _ = write!(text, "{}", crate::numfmt::scaled_round0(bytes, power));
+            }
+        }
+        text.push_str(unit);
         let len = text.len();
         if len < pad_width {
             out.push(Span::raw(&SPACES[..(pad_width - len).min(SPACES.len())]));
@@ -326,14 +336,106 @@ fn value_width(col: SortColumn, tr: &Strings) -> u16 {
     }
 }
 
+/// Whether a column's values are numbers or other ASCII text aligned to the
+/// right, for [`fit_number`].
+fn is_number(col: SortColumn) -> bool {
+    !matches!(
+        col,
+        SortColumn::User
+            | SortColumn::PriorityClass
+            | SortColumn::Status
+            | SortColumn::Elevated
+            | SortColumn::Efficiency
+            | SortColumn::Command
+    )
+}
+
+/// The least a column needs to show its usual values whole: their longest text
+/// without the blanks that set it off. Names can lose their end, so the user
+/// column asks for less than its values take.
+fn tight_width(col: SortColumn, tr: &Strings) -> u16 {
+    match col {
+        SortColumn::Pid | SortColumn::PPid => 6,
+        SortColumn::User => 5,
+        SortColumn::Priority | SortColumn::Threads | SortColumn::Arch => 3,
+        SortColumn::PriorityClass => class_width(tr) as u16,
+        SortColumn::Status => value_width(col, tr),
+        // "1023M"; "100.0" and "12345" are as long.
+        SortColumn::Virt
+        | SortColumn::Res
+        | SortColumn::Shr
+        | SortColumn::IoRate
+        | SortColumn::IoReadRate
+        | SortColumn::IoWriteRate
+        | SortColumn::IoRead
+        | SortColumn::IoWrite
+        | SortColumn::GpuMem
+        | SortColumn::NpuMem
+        | SortColumn::Cpu
+        | SortColumn::Gpu
+        | SortColumn::Npu
+        | SortColumn::HandleCount => 5,
+        SortColumn::Mem => 4,
+        SortColumn::Time => 8,      // "12h34:56"
+        SortColumn::StartTime => 6, // "12d23h"
+        SortColumn::Elevated | SortColumn::Efficiency => 2,
+        SortColumn::Command => 7, // "svchost"
+    }
+}
+
+/// Fit a number (ASCII `spans`) into a column narrower than
+/// the one it was padded for. The blanks in front go first. Digits that still
+/// find no room end in "…", so a cut number never passes for a smaller one.
+fn fit_number(spans: &mut [Span<'_>], width: usize) {
+    use std::borrow::Cow;
+
+    let total: usize = spans.iter().map(|span| span.content.len()).sum();
+    let mut surplus = total.saturating_sub(width);
+    for span in spans.iter_mut() {
+        let blanks = span.content.bytes().take_while(|&b| b == b' ').count();
+        let cut = blanks.min(surplus);
+        surplus -= cut;
+        match &mut span.content {
+            Cow::Borrowed(text) => *text = &text[cut..],
+            Cow::Owned(text) => drop(text.drain(..cut)),
+        }
+        if surplus == 0 {
+            return;
+        }
+        if !span.content.is_empty() {
+            break;
+        }
+    }
+
+    // Emptied, not removed: the strings go back to the pool with the row.
+    let mut room = width.saturating_sub(1);
+    let mut marked = false;
+    for span in spans {
+        let kept = span.content.len().min(room);
+        let cut_here = kept < span.content.len() && !marked;
+        match &mut span.content {
+            Cow::Borrowed(text) if cut_here && kept == 0 => *text = "…",
+            Cow::Borrowed(text) => *text = &text[..kept],
+            Cow::Owned(text) => {
+                text.truncate(kept);
+                if cut_here {
+                    text.push('…');
+                }
+            }
+        }
+        marked |= cut_here;
+        room = if marked { 0 } else { room - kept };
+    }
+}
+
 /// Place `columns` across `area`, into the reused `bounds`. The table paints at
 /// these positions and mouse clicks are resolved against them.
 ///
-/// When the sum of value widths exceeds the available area, each fixed-width
-/// (non-Command) column is scaled down proportionally so every column stays
-/// visible — columns shrink instead of getting cut off at the right edge. Room
-/// to spare goes to headings that are longer than their column's values, and
-/// what is left to the command.
+/// When the sum of value widths exceeds the available area, the fixed-width
+/// (non-Command) columns shrink so every column stays visible instead of getting
+/// cut off at the right edge: first by the blanks around their values, then, if
+/// that is not enough, in proportion. Room to spare goes to headings that are
+/// longer than their column's values, and what is left to the command.
 pub(super) fn place_columns(
     bounds: &mut Vec<ColumnBounds>,
     columns: &[SortColumn],
@@ -346,6 +448,8 @@ pub(super) fn place_columns(
     /// How much width to leave for the Command column when the rest has to
     /// shrink. Command is the most important field, so keep it readable.
     const COMMAND_RESERVE: u16 = 12;
+    /// What long headings leave of it: a program's name.
+    const COMMAND_BESIDE_HEADINGS: u16 = 16;
 
     bounds.clear();
     bounds.extend(columns.iter().map(|&column| ColumnBounds {
@@ -370,7 +474,7 @@ pub(super) fn place_columns(
 
     if fixed_natural + command_reserve <= available {
         let command_width = if has_command {
-            SortColumn::Command.width()
+            COMMAND_BESIDE_HEADINGS
         } else {
             0
         };
@@ -388,26 +492,54 @@ pub(super) fn place_columns(
             }
         }
     } else {
-        let budget = available.saturating_sub(command_reserve);
+        let tight_sum: u16 = columns.iter().map(|&column| tight_width(column, tr)).sum();
+        let command_tight = if has_command {
+            tight_width(SortColumn::Command, tr)
+        } else {
+            0
+        };
+        let tight_fixed = tight_sum - command_tight;
+        let values_fit = tight_sum <= available;
+        let mut budget = available.saturating_sub(command_reserve);
+        if values_fit {
+            budget = budget.max(tight_fixed); // whole numbers before a longer command
+        }
+        // Shared out by what each column can give up, or else by what it needs.
+        let blanks = u32::from(fixed_natural - tight_fixed).max(1);
         for bound in bounds.iter_mut() {
             if bound.column == SortColumn::Command {
-                bound.width = COMMAND_RESERVE;
+                bound.width = command_reserve.min(available.saturating_sub(budget));
                 continue;
             }
-            let scaled = u32::from(bound.width) * u32::from(budget) / u32::from(fixed_natural);
-            // Half a state, or one without its leaf, says too little.
-            let min = match bound.column {
-                SortColumn::Status => bound.width,
-                _ => MIN_COL_WIDTH,
+            let tight = tight_width(bound.column, tr);
+            bound.width = if values_fit {
+                let kept =
+                    u32::from(bound.width - tight) * u32::from(budget - tight_fixed) / blanks;
+                tight + kept as u16
+            } else {
+                let scaled = u32::from(tight) * u32::from(budget) / u32::from(tight_fixed.max(1));
+                // Half a state, or one without its leaf, says too little. Two
+                // classes can start alike ("Norm-", "Norm+") and a PID is no use
+                // in part, so they stay whole as well unless that leaves hardly
+                // anything of the other columns.
+                let min = match bound.column {
+                    SortColumn::Status => tight,
+                    SortColumn::PriorityClass | SortColumn::Pid if budget > fixed_natural / 2 => {
+                        tight
+                    }
+                    _ => MIN_COL_WIDTH,
+                };
+                (scaled as u16).max(min)
             };
-            bound.width = (scaled as u16).max(min);
         }
-        // Redistribute the integer-division remainder: every non-Command column
-        // gets +1 until it is exhausted, leftmost first.
+        // Redistribute the integer-division remainder: every column that is
+        // still short of its full width gets +1 until it is exhausted, leftmost
+        // first.
         let assigned = fixed_sum(bounds);
         for bound in bounds
             .iter_mut()
             .filter(is_fixed)
+            .filter(|bound| bound.width < value_width(bound.column, tr))
             .take(usize::from(budget.saturating_sub(assigned)))
         {
             bound.width += 1;
@@ -570,7 +702,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
         let display_command = app.command_text()(proc);
 
         // Push one column's spans for this process.
-        let push_cell = |col: &SortColumn, out: &mut Vec<Span<'a>>| {
+        let push_cell = |col: &SortColumn, width: usize, out: &mut Vec<Span<'a>>| {
             // Command column uses multi-span for colored indicators (htop style)
             if *col == SortColumn::Command {
                 // Emit tree prefix BEFORE per-row badges (`●`, `🛡️`, `[x86]`) so
@@ -719,10 +851,15 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                 return;
             }
 
+            // One of a byte column's cells stays blank unless the column is narrow.
+            let bytes_width = usize::from(col.width().saturating_sub(1)).min(width);
             let (text, color) = match col {
                 SortColumn::Pid => (
-                    if is_selected {
-                        fmt!("▶{:>5}", proc.pid)
+                    // The marker is dropped where it would cost a digit; the
+                    // selected row is highlighted as well.
+                    if is_selected && (proc.pid.checked_ilog10().unwrap_or(0) as usize + 1) < width
+                    {
+                        fmt!("▶{:>1$}", proc.pid, (width - 1).min(5))
                     } else {
                         fmt!("{:>6}", proc.pid)
                     },
@@ -785,7 +922,11 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                         }
                     };
                     let mut class = pooled_string();
-                    push_cells_right(&mut class, priority_class.short_name(app.tr), class_cells);
+                    push_cells_right(
+                        &mut class,
+                        priority_class.short_name(app.tr),
+                        class_cells.min(width),
+                    );
                     (class, color)
                 }
                 SortColumn::Threads => {
@@ -804,7 +945,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         proc.virtual_mem,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -816,7 +957,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         proc.resident_mem,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -828,7 +969,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         proc.shared_mem,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -970,7 +1111,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         bytes,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -995,7 +1136,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         bytes,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -1020,7 +1161,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         bytes,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -1053,7 +1194,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         proc.gpu_memory,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -1086,7 +1227,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                     push_bytes_colored(
                         out,
                         proc.npu_memory,
-                        col.width().saturating_sub(1) as usize,
+                        bytes_width,
                         theme,
                         is_selected,
                         app.config.highlight_large_numbers,
@@ -1114,8 +1255,12 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
             };
             out.push(Span::styled(text, style));
         };
-        for col in visible_columns {
-            push_cell(col, &mut spans);
+        for (col, &width) in visible_columns.iter().zip(&widths) {
+            let start = spans.len();
+            push_cell(col, usize::from(width), &mut spans);
+            if width < col.width() && is_number(*col) {
+                fit_number(&mut spans[start..], usize::from(width));
+            }
             cell_ends.push(spans.len());
         }
 

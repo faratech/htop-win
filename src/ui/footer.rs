@@ -7,9 +7,6 @@ use crate::i18n::fill;
 
 /// Widest label drawn; longer ones (from a language pack) are cut.
 const MAX_LABEL_WIDTH: u16 = 12;
-/// Blank run for empty footer slots (label + gap 1 + key 1).
-const FOOTER_BLANKS: &str = "              ";
-const _: () = assert!(FOOTER_BLANKS.len() == MAX_LABEL_WIDTH as usize + 2);
 
 /// One function key bar slot: F-key number for click regions, key text, label.
 type KeySlot = (Option<u8>, &'static str, &'static str);
@@ -22,12 +19,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let footer_focused = app.focus_region == FocusRegion::Footer;
     let focused_key_index = app.focus_index;
 
-    // Compute the label width that will fit in this terminal. Labels max out at
-    // 6 chars (htop's default) but shrink down to 0 on very narrow widths so at
-    // least the key numbers stay visible.
-    let label_width = compute_label_width(&function_keys, area.width);
+    // Room for the labels in this terminal. They get 6 cells each (htop's
+    // default) or more, but shrink down to 0 on very narrow widths so at least
+    // the key numbers stay visible.
+    let widths = LabelWidths::fit(&function_keys, area.width);
     let slot_gap = 1;
-    let empty_slot_width = label_width + slot_gap + 1; // 1 char stand-in for missing key + label + gap
 
     // Track x position for registering function key bounds
     let mut x_pos = area.x;
@@ -37,59 +33,54 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut spans = pooled_spans();
     for (key_num, key_str, label) in &function_keys {
         if key_str.is_empty() {
-            // Empty key/label pair — fill with blanks sized to match other slots
-            x_pos += empty_slot_width;
-            spans.push(Span::styled(
-                &FOOTER_BLANKS[..empty_slot_width as usize],
-                Style::default().bg(theme.background),
-            ));
-        } else {
-            let key_width = unicode_width::UnicodeWidthStr::width(*key_str) as u16;
-            let total_width = key_width + label_width + slot_gap;
-
-            // Register function key region clamped to the visible footer bar
-            if let Some(num) = key_num
-                && x_pos < area.right()
-            {
-                let clamped = total_width.min(area.right().saturating_sub(x_pos));
-                app.ui_bounds.add_function_key(*num, x_pos, area.y, clamped);
-            }
-
-            x_pos += total_width;
-
-            // Check if this key is focused
-            let is_focused = footer_focused && key_num.is_some() && key_index == focused_key_index;
-            key_index += if key_num.is_some() { 1 } else { 0 };
-
-            // Linux htop parity: F-key number is White on Black (FUNCTION_KEY),
-            // label is Black on Cyan (FUNCTION_BAR). Focused key inverts.
-            let (key_fg, key_bg, label_fg, label_bg) = if is_focused {
-                (
-                    theme.selection_fg,
-                    theme.selection_bg,
-                    theme.function_key,
-                    theme.background,
-                )
-            } else {
-                (
-                    theme.function_key,
-                    theme.background,
-                    theme.function_bar_fg,
-                    theme.function_bar_bg,
-                )
-            };
-
-            // Truncate label to the dynamic label width (avoids overflow
-            // on narrow terminals) and pad it to fill the slot.
-            let mut label_padded = pooled_string();
-            push_cells(&mut label_padded, label, usize::from(label_width));
-
-            spans.extend([
-                Span::styled(*key_str, Style::default().fg(key_fg).bg(key_bg)),
-                Span::styled(label_padded, Style::default().fg(label_fg).bg(label_bg)),
-                Span::styled(" ", Style::default().bg(theme.background)),
-            ]);
+            continue;
         }
+        let key_width = unicode_width::UnicodeWidthStr::width(*key_str) as u16;
+        let label_width = widths.of(label);
+        let total_width = key_width + label_width + slot_gap;
+
+        // Register function key region clamped to the visible footer bar
+        if let Some(num) = key_num
+            && x_pos < area.right()
+        {
+            let clamped = total_width.min(area.right().saturating_sub(x_pos));
+            app.ui_bounds.add_function_key(*num, x_pos, area.y, clamped);
+        }
+
+        x_pos += total_width;
+
+        // Check if this key is focused
+        let is_focused = footer_focused && key_num.is_some() && key_index == focused_key_index;
+        key_index += if key_num.is_some() { 1 } else { 0 };
+
+        // Linux htop parity: F-key number is White on Black (FUNCTION_KEY),
+        // label is Black on Cyan (FUNCTION_BAR). Focused key inverts.
+        let (key_fg, key_bg, label_fg, label_bg) = if is_focused {
+            (
+                theme.selection_fg,
+                theme.selection_bg,
+                theme.function_key,
+                theme.background,
+            )
+        } else {
+            (
+                theme.function_key,
+                theme.background,
+                theme.function_bar_fg,
+                theme.function_bar_bg,
+            )
+        };
+
+        // Truncate label to the dynamic label width (avoids overflow
+        // on narrow terminals) and pad it to fill the slot.
+        let mut label_padded = pooled_string();
+        push_cells(&mut label_padded, label, usize::from(label_width));
+
+        spans.extend([
+            Span::styled(*key_str, Style::default().fg(key_fg).bg(key_bg)),
+            Span::styled(label_padded, Style::default().fg(label_fg).bg(label_bg)),
+            Span::styled(" ", Style::default().bg(theme.background)),
+        ]);
     }
 
     let line = Line::from(spans);
@@ -106,38 +97,39 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Pick the largest label width (0..=6) that lets the whole footer fit in
-/// `available_width`. Returns 6 on roomy terminals (htop default); shrinks on
-/// narrow ones so at least the `F1`/`F2`/… key numbers remain visible.
-fn compute_label_width(function_keys: &[KeySlot], available_width: u16) -> u16 {
-    // Sum of key display widths (keys with empty strings stand in for a 1-cell blank).
-    let key_chars_total: u16 = function_keys
-        .iter()
-        .map(|(_, k, _)| {
-            if k.is_empty() {
-                1u16
-            } else {
-                unicode_width::UnicodeWidthStr::width(*k) as u16
-            }
-        })
-        .sum();
-    let slots = function_keys.len() as u16;
+/// How wide the labels are drawn: at least `min` cells, and as wide as their
+/// text up to `max`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LabelWidths {
+    min: u16,
+    max: u16,
+}
 
-    let max_label = function_keys
-        .iter()
-        .map(|(_, _, l)| unicode_width::UnicodeWidthStr::width(*l) as u16)
-        .max()
-        .unwrap_or(6)
-        .clamp(6, MAX_LABEL_WIDTH);
-    for candidate in (0..=max_label).rev() {
-        // Each slot consumes `key_chars + candidate + 1 gap` (or
-        // `1 + candidate + 1 gap` for empty slots).
-        let needed = key_chars_total + slots * (candidate + 1);
-        if needed <= available_width {
-            return candidate;
-        }
+impl LabelWidths {
+    /// The widest labels that let the whole key bar fit in `available` cells.
+    /// Where they do not all fit, the longest ones are cut first.
+    fn fit(function_keys: &[KeySlot], available: u16) -> Self {
+        // Unused slots, at the end, take no room.
+        let used = || function_keys.iter().filter(|(_, key, _)| !key.is_empty());
+        // The keys, and the gap after each label.
+        let keys: u16 = used().map(|(_, key, _)| cells(key) + 1).sum();
+        (0..=MAX_LABEL_WIDTH)
+            .rev()
+            .flat_map(|max| [max.min(6), 0].map(|min| Self { min, max }))
+            .find(|widths| {
+                let labels: u16 = used().map(|(_, _, label)| widths.of(label)).sum();
+                keys + labels <= available
+            })
+            .unwrap_or(Self { min: 0, max: 0 })
     }
-    0
+
+    fn of(self, label: &str) -> u16 {
+        cells(label).clamp(self.min, self.max)
+    }
+}
+
+fn cells(text: &str) -> u16 {
+    unicode_width::UnicodeWidthStr::width(text) as u16
 }
 
 /// Up to ten slots, the rest blank.
@@ -388,4 +380,48 @@ fn build_status_line(app: &App) -> Vec<Span<'_>> {
     }
 
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_get_the_room_they_need() {
+        let bar = |labels: [&'static str; 10]| {
+            let keys = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"];
+            std::array::from_fn::<KeySlot, 10, _>(|i| (Some(i as u8 + 1), keys[i], labels[i]))
+        };
+        let english = bar([
+            "Help", "Setup", "Search", "Filter", "Tree", "SortBy", "Nice -", "Nice +", "Kill",
+            "Quit",
+        ]);
+        let fit = |keys: &[KeySlot], width| {
+            let widths = LabelWidths::fit(keys, width);
+            (widths.min, widths.max)
+        };
+        // 21 cells of keys, 10 gaps, and 6 cells per label.
+        assert_eq!(fit(&english, 91), (6, 12));
+        assert_eq!(fit(&english, 90), (0, 12), "whole, without padding");
+        assert_eq!(fit(&english, 80), (0, 5));
+        assert_eq!(fit(&english, 31), (0, 0));
+        assert_eq!(fit(&english, 0), (0, 0));
+
+        // One long label does not make the others as wide.
+        let long = bar([
+            "Hilfe",
+            "Setup",
+            "Suchen",
+            "Filtern",
+            "Baum",
+            "Sortieren",
+            "Prio +",
+            "Prio -",
+            "Beenden",
+            "Ende",
+        ]);
+        assert_eq!(fit(&long, 120), (6, 12));
+        assert_eq!(LabelWidths::fit(&long, 120).of("Sortieren"), 9);
+        assert_eq!(fit(&long, 80), (0, 5));
+    }
 }
