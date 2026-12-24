@@ -3,6 +3,8 @@
 //! into strings kept from earlier frames (`ui::text_pool`), and dialogs write
 //! into kept buffers (`ui::text_lines`).
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -10,7 +12,6 @@ use std::time::{Duration, Instant};
 use htop_win::app::{App, DialogState, SortColumn};
 use htop_win::config::{Config, MeterMode};
 use htop_win::data::SystemSnapshot;
-use htop_win::i18n::{EN, LANGUAGES, Language, Strings, pack};
 use htop_win::system::{
     CpuInfo, GpuInfo, ProcessArch, ProcessEnrichmentRequirements, ProcessInfo, SystemMetrics,
 };
@@ -143,111 +144,9 @@ fn snapshot(tick: u32) -> SystemSnapshot {
     }
 }
 
-fn languages() -> impl Iterator<Item = (&'static Language, &'static Strings)> {
-    let chinese = pack::parse(include_bytes!("../lang/zh-Hans.json")).unwrap();
-    LANGUAGES.iter().zip([&EN, chinese.strings])
-}
-
-/// Every dialog, as the user would find it open.
-fn dialogs(app: &mut App) -> Vec<(&'static str, DialogState)> {
-    let process = app.processes[0].clone();
-    let (identity, name) = (process.identity(), process.name.to_string());
-    let (buffer, original) = ("chrome 进程".to_string(), String::new());
-    let users: Vec<String> = (0..40).map(|i| format!("用户 {i}")).collect();
-    let names = vec!["Adapter A".to_string(), "Adapter B".to_string()];
-
-    let kill = |app: &mut App, tagged: usize| {
-        app.dialog = DialogState::None;
-        app.tagged_pids = app.processes[..tagged]
-            .iter()
-            .map(ProcessInfo::identity)
-            .collect();
-        app.enter_kill_mode();
-        app.tagged_pids.clear();
-        std::mem::take(&mut app.dialog)
-    };
-    let (kill_one, kill_many) = (kill(app, 0), kill(app, 12));
-    assert!(matches!(kill_one, DialogState::Kill { .. }));
-
-    vec![
-        ("help", DialogState::Help { scroll: 30 }),
-        (
-            "search",
-            DialogState::Search {
-                buffer: buffer.clone(),
-                cursor: buffer.len(),
-                original: original.clone(),
-                original_selection: None,
-            },
-        ),
-        (
-            "filter",
-            DialogState::Filter {
-                cursor: buffer.len(),
-                buffer,
-                original,
-                original_selection: None,
-            },
-        ),
-        ("sort", DialogState::SortSelect { index: 9 }),
-        ("kill one", kill_one),
-        ("kill many", kill_many),
-        (
-            "priority",
-            DialogState::Priority {
-                class_index: 2,
-                identity,
-                name,
-            },
-        ),
-        ("setup", DialogState::Setup { selected: 1 }),
-        (
-            "details",
-            DialogState::ProcessInfo {
-                target: Box::new(process),
-                scroll: 0,
-            },
-        ),
-        ("users", DialogState::UserSelect { index: 5, users }),
-        (
-            "environment",
-            DialogState::Environment {
-                scroll: 0,
-                identity,
-            },
-        ),
-        ("colors", DialogState::ColorScheme { index: 2 }),
-        (
-            "language",
-            DialogState::Language {
-                index: 1,
-                downloaded: vec![true, false],
-            },
-        ),
-        ("gpu", DialogState::GpuSelect { index: 1, names }),
-        (
-            "path",
-            DialogState::CommandWrap {
-                scroll: 0,
-                identity,
-            },
-        ),
-        ("columns", DialogState::ColumnConfig { index: 3 }),
-        (
-            "affinity",
-            DialogState::Affinity {
-                mask: 5,
-                selected: 1,
-                identity,
-            },
-        ),
-        ("reset", DialogState::ConfirmReset),
-    ]
-}
-
 #[test]
 fn a_warm_dialog_never_allocates() {
-    for (language, strings) in languages() {
+    common::each_language(|language, strings| {
         for area in [Rect::new(0, 0, 60, 20), Rect::new(0, 0, 160, 50)] {
             let mut app = App::new(Config::default());
             app.clock_override = Some(1_700_100_000);
@@ -256,7 +155,7 @@ fn a_warm_dialog_never_allocates() {
             app.update_displayed_processes();
             let mut compositor = Compositor::new(area);
 
-            let mut dialogs = dialogs(&mut app);
+            let mut dialogs = common::dialogs(&mut app);
             dialogs.push(("error", DialogState::None));
             for (name, dialog) in dialogs {
                 app.dialog = dialog;
@@ -282,15 +181,16 @@ fn a_warm_dialog_never_allocates() {
                 );
             }
         }
-    }
+    });
 }
 
 #[test]
 fn a_steady_main_screen_never_allocates() {
-    for (language, strings) in languages() {
+    common::each_language(|language, strings| {
         for mode in [MeterMode::Bar, MeterMode::Text, MeterMode::Graph] {
-            // The widest shows every column.
-            for area in [(80, 24), (160, 50), (300, 50)].map(|(w, h)| Rect::new(0, 0, w, h)) {
+            // The narrowest cuts numbers short, the widest shows every column.
+            let sizes = [(50, 20), (80, 24), (160, 50), (300, 50)];
+            for area in sizes.map(|(w, h)| Rect::new(0, 0, w, h)) {
                 let mut app = App::new(Config {
                     cpu_meter_mode: mode,
                     memory_meter_mode: mode,
@@ -330,5 +230,5 @@ fn a_steady_main_screen_never_allocates() {
                 );
             }
         }
-    }
+    });
 }

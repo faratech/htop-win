@@ -40,6 +40,12 @@ impl Strings {
         unsafe { std::slice::from_raw_parts((self as *const Self).cast(), KEYS.len()) }
     }
 
+    /// Every string's name, English and text here.
+    pub fn entries(&self) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+        let values = EN.values().iter().zip(self.values());
+        (KEYS.iter().zip(values)).map(|(key, (english, value))| (*key, *english, *value))
+    }
+
     /// Mutable form of [`Self::values`].
     pub(super) fn values_mut(&mut self) -> &mut [&'static str] {
         // SAFETY: as in `values`; `&mut self` makes the borrow unique.

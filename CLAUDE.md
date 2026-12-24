@@ -166,14 +166,24 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
   and low-level error detail. `--help` is translated on a console only; a pipe gets English.
 - `col_*`, `class_*` and `cell_*` have a maximum width (`pack::max_cells`); wider ones show in English.
   `process_list::place_columns` gives a heading longer than its values only room that is to spare.
+  In a narrow window it takes the blanks around values first (`tight_width`), so every number is whole
+  from 80 columns up. A number that still does not fit ends in `…` (`fit_number`): a PID cut to fewer
+  digits is a wrong PID. A new column needs a `tight_width`.
 - Measure text in terminal cells, not `chars().count()` or `{:<n}`: use `ui::pad_cells`,
   `ui::push_cells`, `dialogs::dialog_width`. A Chinese character takes two cells.
 - Borrow translated text (`Span::raw(tr.x)`) on the main screen; `fill` and `pad_cells` write into the
   final string. `tests/draw_allocations.rs` fails if a warm main screen or dialog allocates in any
-  language: add new dialogs to its list.
+  language: it draws `common::dialogs`.
 - Nothing but reading and parsing the pack (~0.3 ms) may happen before the first frame. Its hash is
   checked afterwards, on the refresh thread.
-- `tests/i18n_render.rs` renders the UI in Chinese. Translator guide: `docs/translating.md`.
+- Dialogs grow to fit their text: size a list with `dialogs::list_width`, and never assume a text fits
+  one line. The function key bar shares its line by need (`footer::LabelWidths`).
+- `Language::for_locale` maps Windows locales: `zh-TW`/`HK`/`MO` and `zh-Hant*` to `zh-Hant`, other `zh` to
+  `zh-Hans`, every `pt` to `pt-BR`.
+- `tests/common/packs.rs` lists the packs; every language test runs over all of them. `tests/i18n_fit.rs`
+  draws every dialog and message wide and at 80/120 columns and lists texts that get cut;
+  `tests/i18n_render.rs` checks alignment, headings, clicks and leftover English. A new dialog goes into
+  `common::dialogs`. Translator guide: `docs/translating.md`.
 
 ### Render Verification
 - `tests/retained_render.rs` is the differential gate. Retained frames must equal a from-scratch

@@ -6,7 +6,7 @@ use crate::terminal::{
 use crate::app::{App, DialogState, SetupEntry, SetupItem, SortColumn};
 use crate::i18n::{LANGUAGES, Strings, fill};
 use crate::ui::colors::{ColorScheme, Theme};
-use crate::ui::text_lines::TextLines;
+use crate::ui::text_lines::{TextLines, wrap_text};
 use crate::ui::text_pool::{pooled_display, pooled_fmt, recycle_string};
 use crate::ui::{centered_rect, centered_rect_fixed, pad_cells};
 
@@ -355,16 +355,41 @@ fn help_entries(tr: &Strings) -> [Help; 92] {
     ]
 }
 
-/// Add the help screen's lines numbered `wanted` to `lines`. Returns how many
-/// it has in all.
-fn help_lines(tr: &Strings, wanted: std::ops::Range<usize>, lines: &mut TextLines) -> usize {
+/// Add the help screen's lines numbered `wanted` to `lines`, for a dialog with
+/// `width` cells inside. Returns how many lines it has in all.
+fn help_lines(
+    tr: &Strings,
+    width: usize,
+    wanted: std::ops::Range<usize>,
+    lines: &mut TextLines,
+) -> usize {
     use unicode_width::UnicodeWidthStr;
 
     const RULE: &str = "  ─────────────────────────────────────────────────────────────";
-    /// Keys are padded to this many cells.
-    const KEYS: usize = 19;
-    const BLANKS: &str = "                   ";
-    const _: () = assert!(BLANKS.len() == KEYS);
+    const BLANKS: &str = "                              ";
+
+    // Keys and gestures are padded to one width, so what they do lines up.
+    let keys_width = [
+        tr.mouse_click_process,
+        tr.mouse_double_click,
+        tr.mouse_right_click,
+        tr.mouse_middle_click,
+        tr.mouse_click_header,
+        tr.mouse_click_meter,
+        tr.mouse_click_key,
+        tr.mouse_scroll,
+        tr.mouse_click_row,
+        tr.mouse_click_outside,
+    ]
+    .into_iter()
+    .map(|gesture| gesture.width() + 2)
+    .fold(19, usize::max)
+    .min(BLANKS.len() - 4);
+    // Text that does not fit continues below, unless hardly any room is left.
+    let wrap_width = |indent: usize| match width.saturating_sub(indent) {
+        0..20 => 0,
+        room => room,
+    };
 
     let mut total = 0;
     let mut line = |parts: &[&str]| {
@@ -377,7 +402,9 @@ fn help_lines(tr: &Strings, wanted: std::ops::Range<usize>, lines: &mut TextLine
         total += 1;
     };
     line(&[]);
-    line(&["  ", tr.help_intro]);
+    wrap_text(tr.help_intro, wrap_width(2), |_, text| {
+        line(&["  ", text.trim_start()]);
+    });
     line(&[]);
     for (index, entry) in help_entries(tr).into_iter().enumerate() {
         match entry {
@@ -390,20 +417,33 @@ fn help_lines(tr: &Strings, wanted: std::ops::Range<usize>, lines: &mut TextLine
                 line(&[RULE]);
             }
             Help::Row(keys, text) => {
-                let gap = KEYS.saturating_sub(keys.width()).max(2);
-                line(&["    ", keys, &BLANKS[..gap], text]);
+                let gap = keys_width.saturating_sub(keys.width()).max(2);
+                let mut first = true;
+                wrap_text(text, wrap_width(4 + keys.width() + gap), |_, text| {
+                    if std::mem::take(&mut first) {
+                        line(&["    ", keys, &BLANKS[..gap], text]);
+                    } else {
+                        line(&[&BLANKS[..4 + keys_width], text.trim_start()]);
+                    }
+                });
             }
             Help::Note(text) => {
                 for (index, text) in text.lines().enumerate() {
-                    let indent = if index == 0 { "    " } else { "          " };
-                    line(&[indent, text]);
+                    let mut indent = if index == 0 { "    " } else { "          " };
+                    wrap_text(text, wrap_width(indent.len()), |_, text| {
+                        line(&[indent, text.trim_start()]);
+                        indent = "          ";
+                    });
                 }
             }
         }
     }
     line(&[]);
-    line(&["  ", tr.help_scroll]);
-    line(&["  ", tr.help_close]);
+    for text in [tr.help_scroll, tr.help_close] {
+        wrap_text(text, wrap_width(2), |_, text| {
+            line(&["  ", text.trim_start()]);
+        });
+    }
     line(&[]);
     total
 }
@@ -412,6 +452,11 @@ fn help_lines(tr: &Strings, wanted: std::ops::Range<usize>, lines: &mut TextLine
 /// least `min` (`centered_rect_fixed` caps it to the screen).
 fn dialog_width(min: u16, widest: usize) -> u16 {
     min.max(u16::try_from(widest + 2).unwrap_or(u16::MAX))
+}
+
+/// [`dialog_width`] for a list with a title: neither is cut off.
+fn list_width(min: u16, title: &str, items: &TextLines) -> u16 {
+    dialog_width(min, items.width(0..items.len()).max(cells(title) + 2))
 }
 
 /// Terminal cells `text` takes when written out.
@@ -438,9 +483,10 @@ pub fn draw_help(frame: &mut Frame, app: &mut App) {
 
     let visible_lines = usize::from(area.height.saturating_sub(2));
     let mut lines = TextLines::take();
-    let total_lines = help_lines(app.tr, 0..0, &mut lines);
+    let width = usize::from(area.width.saturating_sub(2));
+    let total_lines = help_lines(app.tr, width, 0..0, &mut lines);
     *scroll = (*scroll).min(total_lines.saturating_sub(visible_lines));
-    help_lines(app.tr, *scroll..*scroll + visible_lines, &mut lines);
+    help_lines(app.tr, width, *scroll..*scroll + visible_lines, &mut lines);
 
     let title = app.tr.title_help;
     render_scrolled_lines(frame, area, title, theme, lines, 0, total_lines, *scroll);
@@ -462,7 +508,8 @@ fn draw_input(frame: &mut Frame, app: &mut App, title: &str, label: &str, gap: &
     let Some((buffer, cursor)) = app.dialog.input_buffer() else {
         return;
     };
-    let area = centered_rect_fixed(50, 3, frame.area());
+    let width = dialog_width(50, cells(title) + 2);
+    let area = centered_rect_fixed(width, 3, frame.area());
     let theme = &app.theme;
     // Border, label, input, border, and a cell for the cursor at the end.
     let label_width = (cells(label) + gap.len()).min(40) as u16;
@@ -530,7 +577,6 @@ pub fn draw_sort_select(frame: &mut Frame, app: &mut App) {
     };
     let index = *index;
     let columns = SortColumn::all();
-    let area = centered_rect_fixed(30, (columns.len() + 2) as u16, frame.area());
 
     let mut items = TextLines::take();
     for (idx, col) in columns.iter().enumerate() {
@@ -544,7 +590,10 @@ pub fn draw_sort_select(frame: &mut Frame, app: &mut App) {
             format_args!(" {}{indicator}", pad_cells(col.label(app.tr), 12)),
         );
     }
-    render_list_dialog(frame, app, area, app.tr.title_sort, items, index, 0, 0);
+    let title = app.tr.title_sort;
+    let width = list_width(30, title, &items);
+    let area = centered_rect_fixed(width, (columns.len() + 2) as u16, frame.area());
+    render_list_dialog(frame, app, area, title, items, index, 0, 0);
 }
 
 /// Wide enough that no question or action is cut off, whatever the language.
@@ -612,7 +661,9 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
         lines.push(dim, name);
         lines.line(text, &target.name);
         let area_width = kill_width.min(frame.area().width);
-        let cmd_max = (area_width.saturating_sub(10) as usize).max(12);
+        let cmd_max = (area_width as usize)
+            .saturating_sub(label_width + 4)
+            .max(12);
         let (shown, ellipsis) = truncate_str(&target.command, cmd_max);
         lines.push(dim, command);
         lines.line(dim, format_args!("{shown}{ellipsis}"));
@@ -804,6 +855,11 @@ pub fn draw_setup(frame: &mut Frame, app: &mut App) {
             }
         }
     }
+    let width = list_width(area.width, tr.title_setup, &items);
+    let area = Rect {
+        y: area.y,
+        ..centered_rect_fixed(width, area.height, frame.area())
+    };
     render_list_dialog(frame, app, area, tr.title_setup, items, selected, 0, 0);
 }
 
@@ -889,6 +945,39 @@ fn process_info_text(proc: &crate::system::ProcessInfo, tr: &Strings) -> impl st
         |value: f32| pooled_display(move |text| crate::numfmt::push_tenths(text, value, 0));
     let bytes = |bytes: u64| pooled_display(move |text| crate::system::push_bytes(text, bytes));
 
+    // Values line up in one column after the widest label.
+    let label_width = [
+        tr.info_pid,
+        tr.info_parent_pid,
+        tr.info_name,
+        tr.info_user,
+        tr.info_status,
+        tr.info_architecture,
+        tr.info_base_priority,
+        tr.info_priority_class,
+        tr.info_elevated,
+        tr.info_efficiency,
+        tr.info_threads,
+        tr.info_handles,
+        tr.info_cpu_usage,
+        tr.info_memory_usage,
+        tr.info_virtual_memory,
+        tr.info_resident_memory,
+        tr.info_shared_memory,
+        tr.info_cpu_time,
+        tr.info_read_rate,
+        tr.info_write_rate,
+        tr.info_read_total,
+        tr.info_write_total,
+        tr.info_gpu_usage,
+        tr.info_gpu_memory,
+        tr.info_npu_usage,
+        tr.info_npu_memory,
+    ]
+    .into_iter()
+    .map(cells)
+    .fold(15, usize::max);
+
     std::fmt::from_fn(move |f| {
         let mut first = true;
         let mut section = |title: &str, rows: &[(&str, &dyn std::fmt::Display)]| {
@@ -898,7 +987,7 @@ fn process_info_text(proc: &crate::system::ProcessInfo, tr: &Strings) -> impl st
                 write!(f, "\n{}\n\n{title}\n\n", &RULE[..55 * "─".len()])?;
             }
             for (label, value) in rows {
-                writeln!(f, "{} {value}", pad_cells(label, 15))?;
+                writeln!(f, "{} {value}", pad_cells(label, label_width))?;
             }
             Ok(())
         };
@@ -1080,14 +1169,16 @@ pub fn draw_user_select(frame: &mut Frame, app: &mut App) {
     let index = *index;
     let theme = &app.theme;
     let num_items = users.len() + 1; // +1 for "All users"
-    let area = centered_rect_fixed(35, (num_items + 2).min(20) as u16, frame.area());
 
     let all = std::iter::once(app.tr.users_all);
     let mut items = TextLines::take();
     for (idx, user) in all.chain(users.iter().map(String::as_str)).enumerate() {
         items.line(item_style(idx == index, theme), format_args!(" {user}"));
     }
-    render_list_dialog(frame, app, area, app.tr.title_users, items, index, 0, 0);
+    let title = app.tr.title_users;
+    let width = list_width(35, title, &items);
+    let area = centered_rect_fixed(width, (num_items + 2).min(20) as u16, frame.area());
+    render_list_dialog(frame, app, area, title, items, index, 0, 0);
 }
 
 /// Explain that environment inspection is unavailable.
@@ -1143,12 +1234,10 @@ pub fn draw_language(frame: &mut Frame, app: &mut App) {
         }
         items.end();
     }
-    let area = centered_rect_fixed(
-        dialog_width(44, items.width(0..items.len())),
-        (items.len() + 2) as u16,
-        frame.area(),
-    );
-    render_list_dialog(frame, app, area, app.tr.title_language, items, index, 0, 0);
+    let title = app.tr.title_language;
+    let width = list_width(44, title, &items);
+    let area = centered_rect_fixed(width, (items.len() + 2) as u16, frame.area());
+    render_list_dialog(frame, app, area, title, items, index, 0, 0);
 }
 
 /// Draw color scheme selection dialog
@@ -1158,7 +1247,6 @@ pub fn draw_color_scheme(frame: &mut Frame, app: &mut App) {
     };
     let index = *index;
     let schemes = ColorScheme::all();
-    let area = centered_rect_fixed(30, (schemes.len() + 2) as u16, frame.area());
 
     let mut items = TextLines::take();
     for (idx, scheme) in schemes.iter().enumerate() {
@@ -1172,7 +1260,10 @@ pub fn draw_color_scheme(frame: &mut Frame, app: &mut App) {
             format_args!("{indicator} {}", scheme.name(app.tr)),
         );
     }
-    render_list_dialog(frame, app, area, app.tr.title_colors, items, index, 0, 0);
+    let title = app.tr.title_colors;
+    let width = list_width(30, title, &items);
+    let area = centered_rect_fixed(width, (schemes.len() + 2) as u16, frame.area());
+    render_list_dialog(frame, app, area, title, items, index, 0, 0);
 }
 
 /// Draw GPU meter adapter selection dialog
@@ -1181,7 +1272,6 @@ pub fn draw_gpu_select(frame: &mut Frame, app: &mut App) {
         return;
     };
     let index = *index;
-    let area = centered_rect_fixed(44, (names.len() + 3).min(16) as u16, frame.area());
 
     // "Automatic" is index 0, then the adapters.
     let current = app.config.gpu_meter_adapter.as_deref();
@@ -1197,7 +1287,10 @@ pub fn draw_gpu_select(frame: &mut Frame, app: &mut App) {
             format_args!("{marker} {name}"),
         );
     }
-    render_list_dialog(frame, app, area, app.tr.title_gpu, items, index, 0, 0);
+    let title = app.tr.title_gpu;
+    let width = list_width(44, title, &items);
+    let area = centered_rect_fixed(width, (names.len() + 3).min(16) as u16, frame.area());
+    render_list_dialog(frame, app, area, title, items, index, 0, 0);
 }
 
 /// Draw wrapped executable path (arguments are not collected).
@@ -1236,7 +1329,6 @@ pub fn draw_column_config(frame: &mut Frame, app: &mut App) {
     let index = *index;
     let theme = &app.theme;
     let columns = SortColumn::all();
-    let area = centered_rect_fixed(50, (columns.len() + 4) as u16, frame.area());
 
     let mut items = TextLines::take();
     for (idx, col) in columns.iter().enumerate() {
@@ -1257,7 +1349,10 @@ pub fn draw_column_config(frame: &mut Frame, app: &mut App) {
     items.end();
     items.line(Style::default().fg(theme.text_dim), app.tr.columns_hint);
 
-    render_list_dialog(frame, app, area, app.tr.title_columns, items, index, 0, 2);
+    let title = app.tr.title_columns;
+    let width = list_width(50, title, &items);
+    let area = centered_rect_fixed(width, (columns.len() + 4) as u16, frame.area());
+    render_list_dialog(frame, app, area, title, items, index, 0, 2);
 }
 
 /// Style of a list item with a checkbox.
@@ -1288,7 +1383,6 @@ pub fn draw_affinity(frame: &mut Frame, app: &mut App) {
     let identity = *identity;
     let cpu_count = app.system_metrics.cpu.core_usage.len();
     let height = (cpu_count + 4).min(20) as u16;
-    let area = centered_rect_fixed(35, height, frame.area());
 
     let theme = &app.theme;
 
@@ -1314,6 +1408,8 @@ pub fn draw_affinity(frame: &mut Frame, app: &mut App) {
     }
 
     let title = app.tr.title_affinity;
+    let width = list_width(35, title, &items);
+    let area = centered_rect_fixed(width, height, frame.area());
     render_list_dialog(frame, app, area, title, items, selected + 2, 2, 0);
 }
 

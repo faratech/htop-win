@@ -6,12 +6,13 @@
 //! everything that shapes the screen, plus scripted edge cases, and checks
 //! the dirty-row budgets that make the retained frame worth having.
 
+mod common;
+
 use std::time::{Duration, Instant};
 
 use htop_win::app::{App, DialogState, ScreenTab};
 use htop_win::config::{Config, MeterMode};
 use htop_win::data::SystemSnapshot;
-use htop_win::i18n::{EN, LANGUAGES, Strings, pack};
 use htop_win::system::{
     CpuInfo, GpuInfo, MemoryInfo, ProcessArch, ProcessEnrichmentRequirements, ProcessInfo,
     SystemMetrics,
@@ -300,9 +301,7 @@ fn retained_frames_match_full_renders_through_a_random_walk() {
     h.apply(&mut rng, cores, count);
     h.frame("initial");
 
-    let chinese = pack::parse(include_bytes!("../lang/zh-Hans.json")).unwrap();
-    let languages: [(_, &'static Strings); 2] =
-        [(&LANGUAGES[0], &EN), (&LANGUAGES[1], chinese.strings)];
+    let languages = common::languages();
 
     for step in 0..2000 {
         let label = match rng.below(27) {
@@ -454,9 +453,9 @@ fn retained_frames_match_full_renders_through_a_random_walk() {
                 "status"
             }
             25 => {
-                let (language, strings) = languages[rng.below(2) as usize];
+                let (language, strings) = languages[rng.below(languages.len() as u64) as usize];
                 h.app.set_language(language, strings, false);
-                h.app.language_hint = [None, Some(LANGUAGES[1].hint)][rng.below(2) as usize];
+                h.app.language_hint = [None, Some(languages[1].0.hint)][rng.below(2) as usize];
                 "language"
             }
             _ => {

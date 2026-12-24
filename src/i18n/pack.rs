@@ -40,11 +40,88 @@ pub static LANGUAGES: &[Language] = &[
         sha256: "",
     },
     Language {
+        tag: "de",
+        name: "Deutsch",
+        english_name: "German",
+        hint: "[Für Deutsch F2 drücken]",
+        sha256: "e07132c9e6567ecddd19695d624b3356b36b83b7508742ee877403e2532c3b2a",
+    },
+    Language {
+        tag: "es",
+        name: "Español",
+        english_name: "Spanish",
+        hint: "[Presione F2 para cambiar a español]",
+        sha256: "b16e1b2233f4a5319b02d59b5cfa501c4e51cc4c8e01025e58267fb4b8ba0e9d",
+    },
+    Language {
+        tag: "fr",
+        name: "Français",
+        english_name: "French",
+        hint: "[Appuyez sur F2 pour passer en français]",
+        sha256: "7ce0cabef4f4839915bbddaf936eb570ee61768819ef602ec3f6ce678f4521c4",
+    },
+    Language {
+        tag: "it",
+        name: "Italiano",
+        english_name: "Italian",
+        hint: "[Premi F2 per passare all'italiano]",
+        sha256: "2d1bdfa0584503b767dfcc992acf17ccc2bf7748fc169f0b2e9f9d904f363082",
+    },
+    Language {
+        tag: "ja",
+        name: "日本語",
+        english_name: "Japanese",
+        hint: "[F2 キーで日本語に切り替え]",
+        sha256: "b3d13959eb399a7e699da52c910c898754c156eff96e1524f1fce4a27106e14e",
+    },
+    Language {
+        tag: "ko",
+        name: "한국어",
+        english_name: "Korean",
+        hint: "[F2 키를 눌러 한국어로 전환]",
+        sha256: "d293e966e5d7b4756844d2a6a202d093de0c14ac713009e481cf13731e995398",
+    },
+    Language {
+        tag: "pl",
+        name: "Polski",
+        english_name: "Polish",
+        hint: "[Naciśnij F2, aby przełączyć na polski]",
+        sha256: "2126d3ad02373c0e35bba478e37f392be310fb3b0d2a2e8afab0e197d1d79cc6",
+    },
+    Language {
+        tag: "pt-BR",
+        name: "Português (Brasil)",
+        english_name: "Brazilian Portuguese",
+        hint: "[Pressione F2 para mudar para português]",
+        sha256: "237efde6634a5e70b2560caa6e918836e4b986988f3dd2aedfe9ec8c20ca65a5",
+    },
+    Language {
+        tag: "ru",
+        name: "Русский",
+        english_name: "Russian",
+        hint: "[Нажмите F2, чтобы переключиться на русский]",
+        sha256: "98d898731381c36155efe011f29bb18b786d9597299f7fc1451639a851cb951b",
+    },
+    Language {
+        tag: "tr",
+        name: "Türkçe",
+        english_name: "Turkish",
+        hint: "[Türkçe için F2'ye basın]",
+        sha256: "f3fb73b3596b421c7645c0a4d6d395f6048b9f007c3e0650e7c6fc2946617734",
+    },
+    Language {
         tag: "zh-Hans",
         name: "简体中文",
         english_name: "Simplified Chinese",
         hint: "[按 F2 可切换为中文]",
         sha256: "4398eb95e9b7e83376d23e9e5f2cb7af610787026bd88f58d676e4845c69216e",
+    },
+    Language {
+        tag: "zh-Hant",
+        name: "繁體中文",
+        english_name: "Traditional Chinese",
+        hint: "[按 F2 可切換為中文]",
+        sha256: "f54c42421590d9f64b7fd4deb5179b524e51c3f14bdae80732dadc20dc8e9dc3",
     },
 ];
 
@@ -81,14 +158,13 @@ impl Language {
                     .clone()
                     .any(|subtag| names.iter().any(|name| subtag.eq_ignore_ascii_case(name)))
             };
-            // Without a script subtag these regions write Traditional Chinese,
-            // which has no pack yet. Showing Simplified would be a wrong guess.
+            // Without a script subtag these regions write Traditional Chinese.
             let traditional = !has(&["Hans"]) && has(&["Hant", "TW", "HK", "MO"]);
-            return if traditional {
-                None
-            } else {
-                Self::from_tag("zh-Hans")
-            };
+            return Self::from_tag(if traditional { "zh-Hant" } else { "zh-Hans" });
+        }
+        if primary.eq_ignore_ascii_case("pt") {
+            // Portugal's Portuguese has no pack of its own.
+            return Self::from_tag("pt-BR");
         }
         Self::from_tag(primary)
     }
@@ -366,10 +442,17 @@ fn sha256_hex(_bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/common/packs.rs"]
+mod packs;
+
+#[cfg(test)]
 mod tests {
+    use super::packs::PACKS;
     use super::*;
 
-    const ZH_HANS: &[u8] = include_bytes!("../../lang/zh-Hans.json");
+    fn bytes(tag: &str) -> &'static [u8] {
+        PACKS.iter().find(|(name, _)| *name == tag).unwrap().1
+    }
 
     fn pack(strings: &str) -> Pack {
         parse(
@@ -401,19 +484,34 @@ mod tests {
             assert_eq!(tag(simplified), Some("zh-Hans"), "{simplified}");
         }
         for traditional in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-TW", "ZH-tw"] {
-            assert_eq!(tag(traditional), None, "{traditional}");
+            assert_eq!(tag(traditional), Some("zh-Hant"), "{traditional}");
         }
-        assert_eq!(tag("en-US"), Some("en"));
-        assert_eq!(tag("fr-FR"), None);
+        for (locale, language) in [
+            ("en-US", "en"),
+            ("de-AT", "de"),
+            ("es-MX", "es"),
+            ("fr-CA", "fr"),
+            ("it-IT", "it"),
+            ("ja-JP", "ja"),
+            ("ko-KR", "ko"),
+            ("pl-PL", "pl"),
+            ("pt-BR", "pt-BR"),
+            ("pt-PT", "pt-BR"),
+            ("ru-RU", "ru"),
+            ("tr-TR", "tr"),
+        ] {
+            assert_eq!(tag(locale), Some(language), "{locale}");
+        }
+        assert_eq!(tag("nl-NL"), None);
         assert_eq!(tag(""), None);
 
         let detect = |list: &[&str]| {
             let list: Vec<String> = list.iter().map(|locale| locale.to_string()).collect();
             super::detect(&list).map(|language| language.tag)
         };
-        assert_eq!(detect(&["fr-FR", "zh-CN", "en-US"]), Some("zh-Hans"));
+        assert_eq!(detect(&["nl-NL", "zh-CN", "en-US"]), Some("zh-Hans"));
         assert_eq!(detect(&["en-GB", "zh-CN"]), Some("en"));
-        assert_eq!(detect(&["fr-FR"]), None);
+        assert_eq!(detect(&["nl-NL"]), None);
         assert_eq!(detect(&[]), None);
     }
 
@@ -432,18 +530,56 @@ mod tests {
             sha256_hex(b"abc").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
-        assert_eq!(
-            sha256_hex(ZH_HANS).as_deref(),
-            Some(Language::from_tag("zh-Hans").unwrap().sha256),
-            "lang/zh-Hans.json changed: put the hash on the left in LANGUAGES"
-        );
+        for (tag, bytes) in PACKS {
+            assert_eq!(
+                sha256_hex(bytes).as_deref(),
+                Some(Language::from_tag(tag).unwrap().sha256),
+                "lang/{tag}.json changed: put the hash on the left in LANGUAGES"
+            );
+        }
     }
 
     #[test]
     fn shipped_packs_are_complete_and_clean() {
-        let pack = parse(ZH_HANS).unwrap();
-        assert_eq!(pack.tag, "zh-Hans");
-        assert_eq!(pack.problems, Vec::<String>::new());
+        let tags: Vec<_> = PACKS.iter().map(|(tag, _)| *tag).collect();
+        let registered: Vec<_> = LANGUAGES[1..].iter().map(|l| l.tag).collect();
+        assert_eq!(tags, registered, "tests/common/packs.rs and LANGUAGES");
+        for (tag, bytes) in PACKS {
+            let pack = parse(bytes).unwrap();
+            assert_eq!(pack.tag, *tag);
+            assert_eq!(pack.problems, Vec::<String>::new(), "{tag}");
+        }
+    }
+
+    /// The help screen names tabs, columns, menu items and meter modes.
+    #[test]
+    fn help_uses_the_names_on_screen() {
+        for (tag, bytes) in PACKS {
+            let tr = parse(bytes).unwrap().strings;
+            for (text, names) in [
+                (tr.help_next_tab, vec![tr.tab_main, tr.tab_io]),
+                (
+                    tr.help_gpu_note,
+                    vec![
+                        tr.meter_gpu,
+                        tr.meter_npu,
+                        tr.col_gpu,
+                        tr.col_gpu_memory,
+                        tr.col_npu,
+                        tr.col_npu_memory,
+                        tr.setup_columns,
+                    ],
+                ),
+                (
+                    tr.help_click_meter,
+                    vec![tr.mode_bar, tr.mode_text, tr.mode_graph],
+                ),
+            ] {
+                for name in names {
+                    assert!(text.contains(name), "{tag}: {name:?} is not in {text:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -499,7 +635,7 @@ mod tests {
     #[test]
     fn a_download_that_is_not_the_pinned_pack_is_refused() {
         let language = Language::from_tag("zh-Hans").unwrap();
-        let mut altered = ZH_HANS.to_vec();
+        let mut altered = bytes("zh-Hans").to_vec();
         *altered.last_mut().unwrap() = b' ';
         assert!(accept(language, &altered).is_err());
         assert!(accept(language, b"").is_err());
