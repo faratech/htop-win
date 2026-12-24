@@ -768,6 +768,7 @@ fn run_tui_inner(
     }
 
     let mut app = App::new(config);
+    app.persist_config = true;
     app.set_runtime_readonly(args.readonly);
     app.update_checked = update_just_applied;
 

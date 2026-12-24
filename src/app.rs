@@ -1033,6 +1033,9 @@ pub struct App {
     /// The tick loop must not retry it continuously and consume user input by
     /// re-arming the same error on every refresh.
     config_save_failed: bool,
+    /// Whether `save_config` writes the user's settings file. Only `main` turns
+    /// this on, so an `App` built by a test can never overwrite real settings.
+    pub persist_config: bool,
 
     /// Collapsed process identities in tree view.
     pub collapsed_pids: HashSet<ProcessIdentity>,
@@ -1249,6 +1252,7 @@ impl App {
             status_message: None,
             config_dirty: false,
             config_save_failed: false,
+            persist_config: false,
             collapsed_pids: HashSet::new(),
             tree_scratch: TreeScratch::default(),
             display_scratch: Vec::new(),
@@ -1447,7 +1451,8 @@ impl App {
         self.theme = self.config.theme();
     }
 
-    /// Save the current configuration (syncs screen tab state first)
+    /// Save the current configuration (syncs screen tab state first).
+    /// Without `persist_config` everything but the file write happens.
     pub fn save_config(&mut self) -> bool {
         // Sync current sort settings to active tab before saving
         if let Some(tab) = self.screen_tabs.get_mut(self.active_tab) {
@@ -1485,7 +1490,11 @@ impl App {
             tab0.sort_column = orig_col;
             tab0.sort_ascending = orig_asc;
         }
-        let result = to_save.save().map_err(|error| error.to_string());
+        let result = if self.persist_config {
+            to_save.save().map_err(|error| error.to_string())
+        } else {
+            Ok(())
+        };
         self.record_config_save_result(result)
     }
 
