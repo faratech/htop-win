@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use htop_win::app::{App, DialogState, ScreenTab};
 use htop_win::config::{Config, MeterMode};
 use htop_win::data::SystemSnapshot;
+use htop_win::i18n::{EN, LANGUAGES, Strings, pack};
 use htop_win::system::{
     CpuInfo, GpuInfo, MemoryInfo, ProcessArch, ProcessEnrichmentRequirements, ProcessInfo,
     SystemMetrics,
@@ -254,7 +255,7 @@ fn cycle_meter(mode: MeterMode) -> MeterMode {
 }
 
 fn open_dialog(app: &mut App, which: u64) {
-    match which % 15 {
+    match which % 16 {
         0 => {
             app.handle_function_key(1);
         }
@@ -285,6 +286,7 @@ fn open_dialog(app: &mut App, which: u64) {
         }
         12 => app.enter_command_wrap_mode(),
         13 => app.enter_column_config_mode(),
+        14 => app.enter_language_mode(),
         _ => app.enter_affinity_mode(),
     }
 }
@@ -298,8 +300,12 @@ fn retained_frames_match_full_renders_through_a_random_walk() {
     h.apply(&mut rng, cores, count);
     h.frame("initial");
 
+    let chinese = pack::parse(include_bytes!("../lang/zh-Hans.json")).unwrap();
+    let languages: [(_, &'static Strings); 2] =
+        [(&LANGUAGES[0], &EN), (&LANGUAGES[1], chinese.strings)];
+
     for step in 0..2000 {
-        let label = match rng.below(26) {
+        let label = match rng.below(27) {
             0..=4 => {
                 h.apply(&mut rng, cores, count);
                 "snapshot"
@@ -446,6 +452,12 @@ fn retained_frames_match_full_renders_through_a_random_walk() {
                     ("expired".to_string(), at.unwrap_or_else(Instant::now))
                 });
                 "status"
+            }
+            25 => {
+                let (language, strings) = languages[rng.below(2) as usize];
+                h.app.set_language(language, strings, false);
+                h.app.language_hint = [None, Some(LANGUAGES[1].hint)][rng.below(2) as usize];
+                "language"
             }
             _ => {
                 h.app.paused = !h.app.paused;

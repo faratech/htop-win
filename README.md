@@ -93,6 +93,7 @@ A dedicated tab focused on disk I/O activity:
 - **8 color themes**: Default, Monochrome, Light Terminal, Midnight, Nord, and more
 - **Configurable columns**: Show/hide and reorder any column, saved per-tab
 - **Adjustable refresh rate**: 100ms to 5 seconds
+- **Languages**: English, and Simplified Chinese (简体中文) as a small download when you pick it in `F2` → Language. [More translations are welcome](docs/translating.md)
 - **Persistent settings**: Configuration saved to `%APPDATA%\htop-win\config`
 
 ---
@@ -193,6 +194,8 @@ Options:
   -M, --no-mouse            Disable mouse support
       --no-meters           Hide header meters
       --readonly            Disable process mutation operations
+      --lang <LANGUAGE>     UI language for this run (`help` lists them; a .json
+                            file tests a language pack)
       --install             Install per-user to PATH (no administrator required)
       --update              Check for and install updates
       --gpu-debug           Print GPU/NPU adapter diagnostics and exit

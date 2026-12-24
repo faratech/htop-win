@@ -1,14 +1,14 @@
 use crate::terminal::{
-    Block, Borders, Clear, Frame, Line, List, ListItem, Modifier, Paragraph, Rect, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Span, Style,
+    Block, Borders, Clear, Frame, Modifier, Rect, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Span, Style,
 };
 
 use crate::app::{App, DialogState, SetupEntry, SetupItem, SortColumn};
-use crate::system::format_bytes;
-use crate::ui::colors::ColorScheme;
-use crate::ui::{centered_rect, centered_rect_fixed};
-
-use crate::ui::colors::Theme;
+use crate::i18n::{LANGUAGES, Strings, fill};
+use crate::ui::colors::{ColorScheme, Theme};
+use crate::ui::text_lines::TextLines;
+use crate::ui::text_pool::{pooled_display, pooled_fmt, recycle_string};
+use crate::ui::{centered_rect, centered_rect_fixed, pad_cells};
 
 /// Style for selected item in lists (uses theme colors)
 fn selected_style(theme: &Theme) -> Style {
@@ -32,71 +32,47 @@ fn item_style(is_selected: bool, theme: &Theme) -> Style {
     }
 }
 
-/// Word-wrap one logical line to `width` columns, preserving its leading
-/// indentation and hard-splitting words longer than the available width
-/// (e.g. long unbroken paths).
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
+/// Unstyled text: it keeps the colors of the dialog.
+const PLAIN: Style = Style {
+    fg: None,
+    bg: None,
+    add_modifier: Modifier::empty(),
+    sub_modifier: Modifier::empty(),
+};
 
-    if width == 0 || text.width() <= width {
-        return vec![text.to_string()];
-    }
+/// A dialog's own colors.
+fn dialog_style(theme: &Theme) -> Style {
+    Style::default().fg(theme.text).bg(theme.background)
+}
 
-    let indent: String = text.chars().take_while(|c| *c == ' ').collect();
-    let indent_width = indent.width();
-    let avail = width.saturating_sub(indent_width).max(1);
+/// Clear `area` and draw a frame there. Returns the area inside it.
+fn draw_box(frame: &mut Frame, area: Rect, title: &str, border: Style, style: Style) -> Rect {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .style(style);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if area.width > 2 {
+        frame.buffer_mut().set_spans(
+            area.x + 1,
+            area.y,
+            &[Span::raw(" "), Span::raw(title), Span::raw(" ")],
+            PLAIN,
+            area.width - 2,
+        );
+    }
+    inner
+}
 
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0usize;
-
-    let rest = &text[indent.len()..];
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    let mut token_is_space = None;
-    for ch in rest.chars() {
-        let is_space = ch.is_whitespace();
-        if token_is_space.is_some_and(|was_space| was_space != is_space) {
-            tokens.push((token_is_space.unwrap(), std::mem::take(&mut token)));
-        }
-        token_is_space = Some(is_space);
-        token.push(ch);
+/// Paint `lines` into `area`, starting with line `first`.
+fn paint_lines(frame: &mut Frame, area: Rect, style: Style, lines: &TextLines, first: usize) {
+    let buf = frame.buffer_mut();
+    buf.set_style(area, style);
+    for (y, line) in (area.y..area.bottom()).zip(first..lines.len()) {
+        lines.paint(buf, line, area.x, y, area.width);
     }
-    if let Some(is_space) = token_is_space {
-        tokens.push((is_space, token));
-    }
-
-    for (_is_space, word) in tokens {
-        let word_width = word.width();
-        if current_width > 0 && current_width + word_width > avail {
-            lines.push(format!("{indent}{current}"));
-            current.clear();
-            current_width = 0;
-        }
-        if current_width + word_width <= avail {
-            current.push_str(&word);
-            current_width += word_width;
-        } else {
-            for c in word.graphemes(true) {
-                let char_width = c.width();
-                if current_width > 0 && current_width + char_width > avail {
-                    lines.push(format!("{indent}{current}"));
-                    current.clear();
-                    current_width = 0;
-                }
-                current.push_str(c);
-                current_width += char_width;
-            }
-        }
-    }
-    if !current.is_empty() {
-        lines.push(format!("{indent}{current}"));
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
 }
 
 /// Render a scrollable line-based dialog. Clamps `*scroll` so content can't
@@ -106,21 +82,45 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 fn render_scrollable_dialog(
     frame: &mut Frame,
     area: Rect,
-    block: Block,
-    style: Style,
-    lines: Vec<Line>,
+    title: &str,
+    theme: &Theme,
+    lines: TextLines,
     scroll: &mut usize,
 ) {
     let total_lines = lines.len();
     let visible_lines = area.height.saturating_sub(2) as usize; // Account for border
     *scroll = (*scroll).min(total_lines.saturating_sub(visible_lines));
+    render_scrolled_lines(
+        frame,
+        area,
+        title,
+        theme,
+        lines,
+        *scroll,
+        total_lines,
+        *scroll,
+    );
+}
 
-    let items: Vec<ListItem> = lines.into_iter().skip(*scroll).map(ListItem::new).collect();
-
-    let list = List::new(items).block(block).style(style);
-
-    frame.render_widget(Clear, area);
-    frame.render_widget(list, area);
+/// Render a text dialog of `total_lines` lines scrolled to line `scroll`,
+/// which is line `first` of `lines`.
+#[allow(clippy::too_many_arguments)]
+fn render_scrolled_lines(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    theme: &Theme,
+    lines: TextLines,
+    first: usize,
+    total_lines: usize,
+    scroll: usize,
+) {
+    let visible_lines = area.height.saturating_sub(2) as usize; // Account for border
+    let border = Style::default().fg(theme.border);
+    let background = Style::default().bg(theme.background);
+    let inner = draw_box(frame, area, title, border, background);
+    paint_lines(frame, inner, dialog_style(theme), &lines, first);
+    lines.recycle();
 
     // A zero-width dialog (tiny terminal) has no column for a scrollbar.
     if total_lines > visible_lines && area.width > 0 {
@@ -132,9 +132,9 @@ fn render_scrollable_dialog(
         );
         let mut scrollbar_state = ScrollbarState::new(total_lines)
             .viewport_content_length(visible_lines)
-            .position(*scroll);
+            .position(scroll);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .style(Style::default().fg(style.fg.unwrap_or(crate::terminal::Color::Reset)));
+            .style(Style::default().fg(theme.text));
         frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
     }
 }
@@ -150,9 +150,9 @@ fn cache_dialog_geometry(app: &mut App, area: Rect) {
 }
 
 /// Render a selectable list dialog with a unified scroll model:
-/// `header_rows` leading items pinned to the top, a scrollable middle region
+/// `header_rows` leading lines pinned to the top, a scrollable middle region
 /// that auto-scrolls to keep `selected` visible, and `footer_rows` trailing
-/// items pinned to the bottom. A scrollbar is drawn beside the middle region
+/// lines pinned to the bottom. A scrollbar is drawn beside the middle region
 /// only when it overflows. `selected` is an index into `items` within the
 /// scrollable range (`header_rows ..= items.len()-footer_rows-1`). The drawn
 /// geometry (area, inner rect, scroll offset, header rows) is cached on `app`
@@ -162,9 +162,8 @@ fn render_list_dialog(
     frame: &mut Frame,
     app: &mut App,
     area: Rect,
-    block: Block,
-    style: Style,
-    items: Vec<ListItem>,
+    title: &str,
+    items: TextLines,
     selected: usize,
     header_rows: usize,
     footer_rows: usize,
@@ -202,29 +201,25 @@ fn render_list_dialog(
     let scroll_end = scroll_start + scroll_height;
     let selected_row_style = item_style(true, &app.theme);
 
-    // Collect the visible items in order: header, scrolled middle, footer.
-    // Apply `selected_row_style` at the ListItem level so selection highlights
-    // span the full dialog inner width.
-    let visible: Vec<ListItem> = items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, item)| {
-            let keep =
-                i < header_rows || i >= footer_start || (i >= scroll_start && i < scroll_end);
-            if !keep {
-                return None;
-            }
-            if i == selected && i >= header_rows && i < footer_start {
-                Some(item.style(selected_row_style))
-            } else {
-                Some(item)
-            }
-        })
-        .collect();
-
-    let list = List::new(visible).block(block).style(style);
-    frame.render_widget(Clear, area);
-    frame.render_widget(list, area);
+    // Paint the visible items in order: header, scrolled middle, footer. The
+    // selection highlight spans the full dialog inner width.
+    let border = Style::default().fg(app.theme.border);
+    let background = Style::default().bg(app.theme.background);
+    draw_box(frame, area, title, border, background);
+    let style = dialog_style(&app.theme);
+    let buf = frame.buffer_mut();
+    buf.set_style(inner, style);
+    let visible = (0..total).filter(|&i| {
+        i < header_rows || i >= footer_start || (scroll_start..scroll_end).contains(&i)
+    });
+    for (y, i) in (inner.y..inner.bottom()).zip(visible) {
+        if i == selected && i >= header_rows && i < footer_start {
+            let row = Rect::new(inner.x, y, inner.width, 1);
+            buf.set_style(row, style.patch(selected_row_style));
+        }
+        items.paint(buf, i, inner.x, y, inner.width);
+    }
+    items.recycle();
 
     // Scrollbar beside the middle region only when it overflows.
     if scrollable_len > scroll_height && scroll_height > 0 && area.width > 0 {
@@ -249,233 +244,254 @@ fn render_list_dialog(
     app.dialog_scroll_rows = scroll_height.min(scrollable_len);
 }
 
+/// A horizontal rule, to cut to length.
+const RULE: &str = "────────────────────────────────────────────────────────────";
+
+/// One entry of the help screen.
+enum Help {
+    Section(&'static str),
+    /// Key or gesture, and what it does.
+    Row(&'static str, &'static str),
+    /// Free text; lines after the first are indented further.
+    Note(&'static str),
+}
+
+/// The help screen's content. Key names are the same in every language.
+fn help_entries(tr: &Strings) -> [Help; 92] {
+    use Help::{Note, Row, Section};
+    [
+        Section(tr.help_navigation),
+        Row("Tab", tr.help_next_tab),
+        Row("Shift+Tab", tr.help_previous_tab),
+        Row("Up/Down, j/k", tr.help_move),
+        Row("Left/Right", tr.help_focus),
+        Row("Enter", tr.help_activate),
+        Row("PgUp/PgDown", tr.help_page),
+        Row("Home/End, g/G", tr.help_first_last),
+        Row("0-9", tr.help_pid_digits),
+        Section(tr.help_function_keys),
+        Row("F1, ?", tr.help_f1),
+        Row("F2, S", tr.help_f2),
+        Row("F3, /", tr.help_f3),
+        Row("F4, \\", tr.help_f4),
+        Row("F5, t", tr.help_f5),
+        Row("F6, >, ., <, ,", tr.help_f6),
+        Row("F7, ]", tr.help_f7),
+        Row("F8, [", tr.help_f8),
+        Row("F9", tr.help_f9),
+        Row("F10, q, Q", tr.help_quit),
+        Section(tr.help_tagging),
+        Row("Space", tr.help_tag),
+        Row("c", tr.help_tag_children),
+        Row("Ctrl+T", tr.help_tag_name),
+        Row("Ctrl+A", tr.help_tag_visible),
+        Row("U", tr.help_untag),
+        Row("u", tr.help_user_filter),
+        Row("F", tr.help_follow),
+        Note(tr.help_tag_note),
+        Section(tr.help_tree),
+        Row("+, =", tr.help_expand),
+        Row("-", tr.help_collapse),
+        Row("*", tr.help_expand_all),
+        Row("Backspace", tr.help_collapse_parent),
+        Row(tr.mouse_double_click, tr.help_tag_branch),
+        Section(tr.help_search_sort),
+        Row("n", tr.help_find_next),
+        Row("Shift+F3", tr.help_find_previous),
+        Row("Esc", tr.help_clear_search),
+        Row("N", tr.help_sort_pid),
+        Row("P", tr.help_sort_cpu),
+        Row("M", tr.help_sort_memory),
+        Row("T", tr.help_sort_time),
+        Row("I", tr.help_sort_reverse),
+        Section(tr.help_actions),
+        Row("Enter", tr.help_details),
+        Row("Left / Right", tr.help_scroll_command),
+        Row("e", tr.help_environment),
+        Row("E", tr.help_efficiency),
+        Row("F9 (S / R)", tr.help_kill_suspend),
+        Row("o, O", tr.help_open_location),
+        Row("y", tr.help_copy_path),
+        Row("Y", tr.help_copy_pid),
+        Row("w", tr.help_wrap_path),
+        Row("a", tr.help_affinity),
+        Row("i", tr.help_irix),
+        Row("h, ?", tr.help_show_help),
+        Row("Z", tr.help_pause),
+        Section(tr.help_display),
+        Row("#", tr.help_toggle_header),
+        Row("p", tr.help_toggle_path),
+        Row("K", tr.help_kernel_threads),
+        Row("H", tr.help_user_threads),
+        Row("Ctrl+L", tr.help_redraw),
+        Note(tr.help_gpu_note),
+        Section(tr.help_mouse),
+        Row(tr.mouse_click_process, tr.help_click_process),
+        Row(tr.mouse_double_click, tr.help_double_click),
+        Row(tr.mouse_right_click, tr.help_right_click),
+        Row(tr.mouse_middle_click, tr.help_middle_click),
+        Row(tr.mouse_click_header, tr.help_click_header),
+        Row(tr.mouse_click_meter, tr.help_click_meter),
+        Row(tr.mouse_click_key, tr.help_click_key),
+        Row(tr.mouse_scroll, tr.help_mouse_scroll),
+        Row(tr.mouse_click_row, tr.help_click_row),
+        Row(tr.mouse_click_outside, tr.help_click_outside),
+        Section(tr.help_command_line),
+        Row("-d, --delay MS", tr.help_opt_delay),
+        Row("-u, --user USER", tr.help_opt_user),
+        Row("-t, --tree", tr.help_opt_tree),
+        Row("-s, --sort COLUMN", tr.help_opt_sort),
+        Row("-p, --pid PID,...", tr.help_opt_pid),
+        Row("-F, --filter STR", tr.help_opt_filter),
+        Row("-n, --max-iterations N", tr.help_opt_iterations),
+        Row("--no-mouse", tr.help_opt_no_mouse),
+        Row("--no-color", tr.help_opt_no_color),
+        Row("--no-meters", tr.help_opt_no_meters),
+        Row("--readonly", tr.help_opt_readonly),
+        Section(tr.help_general),
+        Row("Ctrl+C", tr.help_quit),
+        Row("Esc", tr.help_escape),
+        Note(""),
+    ]
+}
+
+/// Add the help screen's lines numbered `wanted` to `lines`. Returns how many
+/// it has in all.
+fn help_lines(tr: &Strings, wanted: std::ops::Range<usize>, lines: &mut TextLines) -> usize {
+    use unicode_width::UnicodeWidthStr;
+
+    const RULE: &str = "  ─────────────────────────────────────────────────────────────";
+    /// Keys are padded to this many cells.
+    const KEYS: usize = 19;
+    const BLANKS: &str = "                   ";
+    const _: () = assert!(BLANKS.len() == KEYS);
+
+    let mut total = 0;
+    let mut line = |parts: &[&str]| {
+        if wanted.contains(&total) {
+            for part in parts {
+                lines.push(PLAIN, part);
+            }
+            lines.end();
+        }
+        total += 1;
+    };
+    line(&[]);
+    line(&["  ", tr.help_intro]);
+    line(&[]);
+    for (index, entry) in help_entries(tr).into_iter().enumerate() {
+        match entry {
+            Help::Section(title) => {
+                if index > 0 {
+                    line(&[]);
+                }
+                line(&[RULE]);
+                line(&["  ", title]);
+                line(&[RULE]);
+            }
+            Help::Row(keys, text) => {
+                let gap = KEYS.saturating_sub(keys.width()).max(2);
+                line(&["    ", keys, &BLANKS[..gap], text]);
+            }
+            Help::Note(text) => {
+                for (index, text) in text.lines().enumerate() {
+                    let indent = if index == 0 { "    " } else { "          " };
+                    line(&[indent, text]);
+                }
+            }
+        }
+    }
+    line(&[]);
+    line(&["  ", tr.help_scroll]);
+    line(&["  ", tr.help_close]);
+    line(&[]);
+    total
+}
+
+/// Width that fits text of `widest` cells inside a bordered dialog, but at
+/// least `min` (`centered_rect_fixed` caps it to the screen).
+fn dialog_width(min: u16, widest: usize) -> u16 {
+    min.max(u16::try_from(widest + 2).unwrap_or(u16::MAX))
+}
+
+/// Terminal cells `text` takes when written out.
+fn cells(text: impl std::fmt::Display) -> usize {
+    struct Cells(usize);
+    impl std::fmt::Write for Cells {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 += unicode_width::UnicodeWidthStr::width(text);
+            Ok(())
+        }
+    }
+    let mut cells = Cells(0);
+    let _ = std::fmt::Write::write_fmt(&mut cells, format_args!("{text}"));
+    cells.0
+}
+
 /// Draw help dialog
 pub fn draw_help(frame: &mut Frame, app: &mut App) {
     let DialogState::Help { scroll } = &mut app.dialog else {
         return;
     };
     let area = centered_rect(80, 80, frame.area());
-    let theme = app.theme.clone();
+    let theme = &app.theme;
 
-    let help_text = vec![
-        "",
-        "  htop-win - Interactive Process Viewer for Windows",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  NAVIGATION",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Tab                Switch to next screen tab (Main / I/O)",
-        "    Shift+Tab          Switch to previous screen tab",
-        "    Up/Down, j/k       Move selection up/down",
-        "    Left/Right         Navigate within focused region",
-        "    Enter              Activate focused element",
-        "    PgUp/PgDown        Page up/down",
-        "    Home/End, g/G      Go to first/last process",
-        "    0-9                Incremental PID search",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  FUNCTION KEYS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    F1, ?              Show this help",
-        "    F2, S              Setup menu (settings, color schemes)",
-        "    F3, /              Search processes (live search)",
-        "    F4, \\              Filter processes (hide non-matching)",
-        "    F5, t              Toggle tree view",
-        "    F6, >, ., <, ,     Select sort column",
-        "    F7, ]              Raise priority (dialog, Enter to apply)",
-        "    F8, [              Lower priority (dialog, Enter to apply)",
-        "    F9                 Force terminate selected/tagged process(es)",
-        "    F10, q, Q          Quit",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  TAGGING & SELECTION",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Space              Tag/untag process and move down",
-        "    c                  Tag process with all its children",
-        "    Ctrl+T             Tag all processes with same name",
-        "    Ctrl+A             Toggle tag on all visible processes",
-        "    U                  Untag all processes",
-        "    u                  Filter by user (show user list)",
-        "    F                  Toggle follow mode (track selected PID)",
-        "    Note: Tagged processes show a yellow ● indicator and are",
-        "          force terminated together with F9. Count in status bar.",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  TREE VIEW (when enabled with F5)",
-        "  ─────────────────────────────────────────────────────────────",
-        "    +, =               Expand selected tree node",
-        "    -                  Collapse selected tree node",
-        "    *                  Toggle expand/collapse all nodes",
-        "    Backspace          Collapse to parent",
-        "    Double-click       Toggle tag for entire branch (parent + children)",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  SEARCH & SORT",
-        "  ─────────────────────────────────────────────────────────────",
-        "    n                  Find next search match",
-        "    Shift+F3           Find previous search match",
-        "    Esc                Clear search highlight",
-        "    N                  Sort by PID",
-        "    P                  Sort by CPU%",
-        "    M                  Sort by Memory%",
-        "    T                  Sort by Time",
-        "    I                  Reverse sort order",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  PROCESS ACTIONS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Enter              Show details (or toggle expand/collapse in tree)",
-        "    Left / Right       Scroll wide command lines horizontally",
-        "    e                  Show process environment variables",
-        "    E                  Toggle Windows Efficiency Mode (EcoQoS)",
-        "    F9 (S / R)         Kill / Suspend / Resume selected or tagged",
-        "    o, O               Open file location in Windows Explorer",
-        "    y                  Copy executable path to clipboard",
-        "    Y                  Copy PID to clipboard",
-        "    w                  Wrap executable path",
-        "    a                  Set CPU affinity",
-        "    i                  Toggle Irix / Solaris CPU% mode",
-        "    h, ?               Show this help screen",
-        "    Z                  Pause/resume process list updates",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  DISPLAY OPTIONS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    #                  Toggle header meters visibility",
-        "    p                  Toggle program path display",
-        "    K                  Toggle kernel threads visibility",
-        "    H                  Toggle user threads visibility",
-        "    Ctrl+L             Redraw/refresh screen",
-        "    Note: On machines with a GPU or NPU, GPU and NPU meters appear",
-        "          in the header; GPU% / GPU-MEM and NPU% / NPU-MEM process",
-        "          columns can be enabled via F2 > Configure columns.",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  MOUSE",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Click process      Select process",
-        "    Double-click       Open process details (or tag branch in tree mode)",
-        "    Right-click        Tag/untag process (for batch termination)",
-        "    Middle-click       Open force-terminate dialog for process",
-        "    Click header       Sort by column",
-        "    Click meter        Cycle meter mode (Bar/Text/Graph)",
-        "    Click F-key        Trigger function key action",
-        "    Scroll             Scroll process list (or dialog content)",
-        "    Click dialog row   Select item (double-click to activate)",
-        "    Click outside      Close dialog",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  COMMAND LINE OPTIONS",
-        "  ─────────────────────────────────────────────────────────────",
-        "    -d, --delay MS     Refresh rate in milliseconds",
-        "    -u, --user USER    Filter by user",
-        "    -t, --tree         Start in tree view",
-        "    -s, --sort COLUMN  Initial sort column",
-        "    -p, --pid PID,...  Show only specific PIDs",
-        "    -F, --filter STR   Initial filter string",
-        "    -n, --max-iterations N  Exit after N updates",
-        "    --no-mouse         Disable mouse support",
-        "    --no-color         Monochrome mode",
-        "    --no-meters        Hide header meters",
-        "    --readonly         Disable process mutation operations",
-        "",
-        "  ─────────────────────────────────────────────────────────────",
-        "  GENERAL",
-        "  ─────────────────────────────────────────────────────────────",
-        "    Ctrl+C             Quit",
-        "    Esc                Close dialog / cancel operation",
-        "",
-        "  Use Up/Down or PgUp/PgDown to scroll this help.",
-        "  Press Esc or q to close.",
-        "",
-    ];
+    let visible_lines = usize::from(area.height.saturating_sub(2));
+    let mut lines = TextLines::take();
+    let total_lines = help_lines(app.tr, 0..0, &mut lines);
+    *scroll = (*scroll).min(total_lines.saturating_sub(visible_lines));
+    help_lines(app.tr, *scroll..*scroll + visible_lines, &mut lines);
 
-    let lines: Vec<Line> = help_text.into_iter().map(Line::from).collect();
-    let block = Block::default()
-        .title(" Help ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    render_scrollable_dialog(
-        frame,
-        area,
-        block,
-        Style::default().fg(theme.text).bg(theme.background),
-        lines,
-        scroll,
-    );
+    let title = app.tr.title_help;
+    render_scrolled_lines(frame, area, title, theme, lines, 0, total_lines, *scroll);
     cache_dialog_geometry(app, area);
 }
 
 /// Draw search dialog
 pub fn draw_search(frame: &mut Frame, app: &mut App) {
-    let (buffer, cursor) = match app.dialog.input_buffer() {
-        Some((b, c)) => (b.to_string(), c),
-        None => return,
-    };
-    let area = centered_rect_fixed(50, 3, frame.area());
-    let theme = app.theme.clone();
-    let max_input_width = area.width.saturating_sub(4) as usize;
-    let (visible_buffer, cursor_width) = input_window(&buffer, cursor, max_input_width);
-
-    let input = Paragraph::new(format!("/{}", visible_buffer))
-        .block(
-            Block::default()
-                .title(" Search ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border)),
-        )
-        .style(Style::default().fg(theme.text).bg(theme.background));
-
-    frame.render_widget(Clear, area);
-    frame.render_widget(input, area);
-
-    if area.width >= 4 && area.height >= 3 {
-        let max_x = area.right().saturating_sub(2);
-        let cursor_x = (area.x + 2 + cursor_width as u16).min(max_x);
-        frame.set_cursor_position((cursor_x, area.y + 1));
-    }
-    cache_dialog_geometry(app, area);
+    draw_input(frame, app, app.tr.title_search, "/", "");
 }
 
 /// Draw filter dialog
 pub fn draw_filter(frame: &mut Frame, app: &mut App) {
-    let (buffer, cursor) = match app.dialog.input_buffer() {
-        Some((b, c)) => (b.to_string(), c),
-        None => return,
+    draw_input(frame, app, app.tr.title_filter, app.tr.label_filter, " ");
+}
+
+/// Draw a one-line text field after `label` and `gap`.
+fn draw_input(frame: &mut Frame, app: &mut App, title: &str, label: &str, gap: &str) {
+    let Some((buffer, cursor)) = app.dialog.input_buffer() else {
+        return;
     };
     let area = centered_rect_fixed(50, 3, frame.area());
     let theme = &app.theme;
-    let max_input_width = area.width.saturating_sub(11) as usize;
-    let (visible_buffer, cursor_width) = input_window(&buffer, cursor, max_input_width);
+    // Border, label, input, border, and a cell for the cursor at the end.
+    let label_width = (cells(label) + gap.len()).min(40) as u16;
+    let max_input_width = area.width.saturating_sub(label_width + 3) as usize;
+    let (visible_buffer, cursor_width) = input_window(buffer, cursor, max_input_width);
+    let mut lines = TextLines::take();
+    lines.line(PLAIN, format_args!("{label}{gap}{visible_buffer}"));
 
-    let input = Paragraph::new(format!("Filter: {}", visible_buffer))
-        .block(
-            Block::default()
-                .title(" Filter ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border)),
-        )
-        .style(Style::default().fg(theme.text).bg(theme.background));
+    let border = Style::default().fg(theme.border);
+    let inner = draw_box(frame, area, title, border, PLAIN);
+    paint_lines(frame, inner, dialog_style(theme), &lines, 0);
+    lines.recycle();
 
-    frame.render_widget(Clear, area);
-    frame.render_widget(input, area);
-
-    if area.width >= 11 && area.height >= 3 {
+    if area.width >= label_width + 3 && area.height >= 3 {
         let max_x = area.right().saturating_sub(2);
-        let cursor_x = (area.x + 9 + cursor_width as u16).min(max_x);
+        let cursor_x = (area.x + 1 + label_width + cursor_width as u16).min(max_x);
         frame.set_cursor_position((cursor_x, area.y + 1));
     }
     cache_dialog_geometry(app, area);
 }
 
-fn input_window(buffer: &str, cursor: usize, width: usize) -> (String, usize) {
+/// The part of `buffer` to show in `width` cells so that the cursor is in it,
+/// and the cursor's cell in that part.
+fn input_window(buffer: &str, cursor: usize, width: usize) -> (&str, usize) {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 
     if width == 0 {
-        return (String::new(), 0);
+        return ("", 0);
     }
     // Input editing stores byte offsets; display only complete clusters.
     let cursor = buffer
@@ -494,17 +510,17 @@ fn input_window(buffer: &str, cursor: usize, width: usize) -> (String, usize) {
             .find(|idx| buffer[*idx..cursor].width() <= width)
             .unwrap_or(cursor);
     }
-    let mut visible = String::new();
+    let mut end = start;
     let mut used_width = 0;
     for cluster in buffer[start..].graphemes(true) {
         let cluster_width = cluster.width();
         if used_width + cluster_width > width {
             break;
         }
-        visible.push_str(cluster);
+        end += cluster.len();
         used_width += cluster_width;
     }
-    (visible, buffer[start..cursor].width())
+    (&buffer[start..end], buffer[start..cursor].width())
 }
 
 /// Draw sort selection dialog
@@ -513,35 +529,34 @@ pub fn draw_sort_select(frame: &mut Frame, app: &mut App) {
         return;
     };
     let index = *index;
-    let theme = &app.theme;
     let columns = SortColumn::all();
     let area = centered_rect_fixed(30, (columns.len() + 2) as u16, frame.area());
 
-    let items: Vec<ListItem> = columns
-        .iter()
-        .enumerate()
-        .map(|(idx, col)| {
-            let indicator = if *col == app.sort_column {
-                if app.sort_ascending { " ▲" } else { " ▼" }
-            } else {
-                ""
-            };
+    let mut items = TextLines::take();
+    for (idx, col) in columns.iter().enumerate() {
+        let indicator = if *col == app.sort_column {
+            if app.sort_ascending { " ▲" } else { " ▼" }
+        } else {
+            ""
+        };
+        items.line(
+            item_style(idx == index, &app.theme),
+            format_args!(" {}{indicator}", pad_cells(col.label(app.tr), 12)),
+        );
+    }
+    render_list_dialog(frame, app, area, app.tr.title_sort, items, index, 0, 0);
+}
 
-            ListItem::new(Line::from(vec![Span::styled(
-                format!(" {:<12}{}", col.name(), indicator),
-                item_style(idx == index, theme),
-            )]))
-        })
-        .collect();
-
-    let block = Block::default()
-        .title(" Sort by ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, index, 0, 0);
+/// Wide enough that no question or action is cut off, whatever the language.
+fn kill_dialog_width(tr: &Strings) -> u16 {
+    let hint = format_args!(
+        "[Y/Enter] {}  [S] {}  [R] {}  [N/Esc] {}",
+        tr.action_kill, tr.action_suspend, tr.action_resume, tr.action_cancel
+    );
+    let widest = cells(tr.kill_ask_one)
+        .max(cells(fill(tr.kill_ask_many, &[&9999])))
+        .max(cells(hint));
+    dialog_width(59, widest)
 }
 
 /// Draw kill confirmation dialog
@@ -556,139 +571,110 @@ pub fn draw_kill_confirm(frame: &mut Frame, app: &mut App) {
     let extra_height = tagged_count.min(8) as u16; // Show up to 8 tagged processes
     let height = base_height + extra_height;
 
-    let area = centered_rect_fixed(59, height, frame.area());
     let theme = &app.theme;
+    let tr = app.tr;
+    let kill_width = kill_dialog_width(tr);
+    let question = Style::default()
+        .fg(theme.failed_read)
+        .add_modifier(Modifier::BOLD);
+    let text = Style::default().fg(theme.text);
+    let dim = Style::default().fg(theme.text_dim);
+    let pid_style = Style::default().fg(theme.meter_value_warn);
 
-    // Build content lines
-    let mut lines: Vec<Line> = Vec::new();
-
+    let mut lines = TextLines::take();
     if tagged_count > 0 {
         // Multiple processes - show list
-        lines.push(Line::from(Span::styled(
-            format!("Force terminate {} tagged processes?", tagged_count),
-            Style::default()
-                .fg(theme.failed_read)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
+        lines.line(question, fill(tr.kill_ask_many, &[&tagged_count]));
+        lines.end();
 
         // List tagged processes (show up to 8)
         for (shown, target) in request.targets().iter().enumerate() {
             if shown >= 8 {
-                lines.push(Line::from(Span::styled(
-                    format!("  ... and {} more", tagged_count - 8),
-                    Style::default().fg(theme.text_dim),
-                )));
+                lines.push(dim, "  ");
+                lines.line(dim, fill(tr.kill_more, &[&(tagged_count - 8)]));
                 break;
             }
-            let proc_name = &target.name;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {} ", target.identity.pid),
-                    Style::default().fg(theme.meter_value_warn),
-                ),
-                Span::styled(proc_name, Style::default().fg(theme.text)),
-            ]));
+            lines.push(pid_style, format_args!("  {} ", target.identity.pid));
+            lines.line(text, &target.name);
         }
     } else {
         let Some(target) = request.targets().first() else {
             return;
         };
-        let (pid, name, command) = (target.identity.pid, &target.name, &target.command);
-        lines.push(Line::from(Span::styled(
-            "Force terminate this process?",
-            Style::default()
-                .fg(theme.failed_read)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
+        lines.line(question, tr.kill_ask_one);
+        lines.end();
 
-        lines.push(Line::from(vec![
-            Span::styled("PID:  ", Style::default().fg(theme.text_dim)),
-            Span::styled(
-                format!("{}", pid),
-                Style::default().fg(theme.meter_value_warn),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Name: ", Style::default().fg(theme.text_dim)),
-            Span::styled(name.clone(), Style::default().fg(theme.text)),
-        ]));
-        let cmd_max = (area.width.saturating_sub(10) as usize).max(12);
-        lines.push(Line::from(vec![
-            Span::styled("Cmd:  ", Style::default().fg(theme.text_dim)),
-            Span::styled(
-                truncate_str(command, cmd_max),
-                Style::default().fg(theme.text_dim),
-            ),
-        ]));
+        let labels = [tr.kill_pid, tr.kill_name, tr.kill_command];
+        let label_width = labels.map(cells).into_iter().max().unwrap_or(0) + 1;
+        let [pid, name, command] = labels.map(|label| pad_cells(label, label_width));
+        lines.push(dim, pid);
+        lines.line(pid_style, target.identity.pid);
+        lines.push(dim, name);
+        lines.line(text, &target.name);
+        let area_width = kill_width.min(frame.area().width);
+        let cmd_max = (area_width.saturating_sub(10) as usize).max(12);
+        let (shown, ellipsis) = truncate_str(&target.command, cmd_max);
+        lines.push(dim, command);
+        lines.line(dim, format_args!("{shown}{ellipsis}"));
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("[Y/Enter]", Style::default().fg(theme.meter_value_ok)),
-        Span::raw(" Kill  "),
-        Span::styled("[S]", Style::default().fg(theme.meter_value_warn)),
-        Span::raw(" Suspend  "),
-        Span::styled("[R]", Style::default().fg(theme.meter_label)),
-        Span::raw(" Resume  "),
-        Span::styled("[N/Esc]", Style::default().fg(theme.failed_read)),
-        Span::raw(" Cancel"),
-    ]));
+    // The keys are the same in every language.
+    lines.end();
+    for (key, color, action, gap) in [
+        ("[Y/Enter]", theme.meter_value_ok, tr.action_kill, "  "),
+        ("[S]", theme.meter_value_warn, tr.action_suspend, "  "),
+        ("[R]", theme.meter_label, tr.action_resume, "  "),
+        ("[N/Esc]", theme.failed_read, tr.action_cancel, ""),
+    ] {
+        lines.push(Style::default().fg(color), key);
+        lines.push(PLAIN, format_args!(" {action}{gap}"));
+    }
+    lines.end();
 
-    let dialog = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Force Terminate Process ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.failed_read))
-                .style(Style::default().bg(theme.background)),
-        )
-        .style(Style::default().fg(theme.text).bg(theme.background));
-
-    frame.render_widget(Clear, area);
-    frame.render_widget(dialog, area);
+    let area = centered_rect_fixed(kill_width, height, frame.area());
+    render_confirmation(frame, area, tr.title_kill, theme, lines);
     cache_dialog_geometry(app, area);
+}
+
+/// Draw a question about something that cannot be undone.
+fn render_confirmation(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    theme: &Theme,
+    lines: TextLines,
+) {
+    let border = Style::default().fg(theme.failed_read);
+    let background = Style::default().bg(theme.background);
+    let inner = draw_box(frame, area, title, border, background);
+    paint_lines(frame, inner, dialog_style(theme), &lines, 0);
+    lines.recycle();
 }
 
 /// Draw reset settings confirmation dialog
 pub fn draw_confirm_reset(frame: &mut Frame, app: &mut App) {
-    let area = centered_rect_fixed(52, 8, frame.area());
     let theme = &app.theme;
+    let tr = app.tr;
 
-    let lines = vec![
-        Line::from(Span::styled(
-            "Reset all settings to default values?",
-            Style::default()
-                .fg(theme.failed_read)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "This will restore default colors, columns, and meters.",
-            Style::default().fg(theme.text_dim),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("[Y/Enter]", Style::default().fg(theme.meter_value_ok)),
-            Span::raw(" Yes, reset  "),
-            Span::styled("[N/Esc]", Style::default().fg(theme.failed_read)),
-            Span::raw(" Cancel"),
-        ]),
-    ];
+    let mut lines = TextLines::take();
+    lines.line(
+        Style::default()
+            .fg(theme.failed_read)
+            .add_modifier(Modifier::BOLD),
+        tr.reset_ask,
+    );
+    lines.end();
+    lines.line(Style::default().fg(theme.text_dim), tr.reset_note);
+    lines.end();
+    lines.push(Style::default().fg(theme.meter_value_ok), "[Y/Enter]");
+    lines.push(PLAIN, format_args!(" {}  ", tr.action_reset));
+    lines.push(Style::default().fg(theme.failed_read), "[N/Esc]");
+    lines.push(PLAIN, format_args!(" {}", tr.action_cancel));
+    lines.end();
 
-    let dialog = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Reset Settings ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.failed_read))
-                .style(Style::default().bg(theme.background)),
-        )
-        .style(Style::default().fg(theme.text).bg(theme.background));
-
-    frame.render_widget(Clear, area);
-    frame.render_widget(dialog, area);
+    let width = dialog_width(52, lines.width(0..lines.len()));
+    let area = centered_rect_fixed(width, 8, frame.area());
+    render_confirmation(frame, area, tr.title_reset, theme, lines);
     cache_dialog_geometry(app, area);
 }
 
@@ -708,9 +694,9 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
     let class_index = *class_index;
     let identity = *identity;
     let pid = identity.pid;
-    let process_info = format!("PID: {} - {}", pid, name);
+    let tr = app.tr;
+    let title = pooled_fmt(format_args!("{}", fill(tr.title_priority, &[&pid, name])));
     let classes = WindowsPriorityClass::all();
-    let area = centered_rect_fixed(55, (classes.len() + 8) as u16, frame.area());
 
     // Read efficiency state from the captured pid (not the live selection): a
     // background re-sort can move a different process under the cursor while the
@@ -720,66 +706,57 @@ pub fn draw_priority(frame: &mut Frame, app: &mut App) {
         .map(|p| p.efficiency_mode)
         .unwrap_or(false);
 
-    let theme = app.theme.clone();
+    let theme = &app.theme;
 
     // Build list of priority classes with base priority values
-    let mut items: Vec<ListItem> = classes
+    let name_width = classes
         .iter()
-        .enumerate()
-        .map(|(idx, class)| {
-            let indicator = if idx == class_index { "▶ " } else { "  " };
-            let style = if idx == class_index {
-                selected_style(&theme)
-            } else {
-                normal_style(&theme)
-            };
-            ListItem::new(Line::from(Span::styled(
-                format!(
-                    "{}{:<14} (base priority: {:>2})",
-                    indicator,
-                    class.name(),
-                    class.base_priority()
-                ),
-                style,
-            )))
-        })
-        .collect();
+        .map(|class| cells(class.name(tr)))
+        .fold(14, usize::max);
+    let mut items = TextLines::take();
+    for (idx, class) in classes.iter().enumerate() {
+        let selected = idx == class_index;
+        items.line(
+            item_style(selected, theme),
+            format_args!(
+                "{}{} {}",
+                if selected { "▶ " } else { "  " },
+                pad_cells(class.name(tr), name_width),
+                fill(
+                    tr.priority_base,
+                    &[&format_args!("{:>2}", class.base_priority())]
+                )
+            ),
+        );
+    }
 
     // Add separator, efficiency mode option, and key hint as pinned footer
     // rows (not selectable, so they stay out of the scroll range and remain
     // visible even when the class list scrolls on short terminals).
-    items.push(ListItem::new(Line::from("")));
-    let efficiency_status = if efficiency_mode {
-        "ON 🌿"
-    } else if !crate::system::efficiency_read_supported() {
-        "Unknown (read unsupported on this OS)"
+    items.end();
+    let footer = items.len();
+    let dim = Style::default().fg(theme.text_dim);
+    items.push(
+        Style::default().fg(theme.label),
+        format_args!("  {} ", tr.priority_efficiency),
+    );
+    if efficiency_mode {
+        let on = Style::default().fg(theme.meter_value_ok);
+        items.line(on, format_args!("{} 🌿", tr.priority_efficiency_on));
+    } else if crate::system::efficiency_read_supported() {
+        items.line(dim, tr.priority_efficiency_off);
     } else {
-        "OFF"
-    };
-    items.push(ListItem::new(Line::from(vec![
-        Span::styled("  [E] Efficiency Mode: ", Style::default().fg(theme.label)),
-        Span::styled(
-            efficiency_status,
-            Style::default().fg(if efficiency_mode {
-                theme.meter_value_ok
-            } else {
-                theme.text_dim
-            }),
-        ),
-    ])));
-    items.push(ListItem::new(Line::from(Span::styled(
-        "↑↓ select, E efficiency, Enter apply, Esc cancel",
-        Style::default().fg(theme.text_dim),
-    ))));
+        items.line(dim, tr.priority_efficiency_unknown);
+    }
+    items.line(dim, tr.priority_hint);
+    let area = centered_rect_fixed(
+        dialog_width(55, items.width(footer..items.len())),
+        (classes.len() + 8) as u16,
+        frame.area(),
+    );
 
-    let block = Block::default()
-        .title(format!(" Set Priority: {} ", process_info))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, class_index, 0, 3);
+    render_list_dialog(frame, app, area, &title, items, class_index, 0, 3);
+    recycle_string(title);
 }
 
 /// Draw setup menu
@@ -789,95 +766,224 @@ pub fn draw_setup(frame: &mut Frame, app: &mut App) {
     };
     let selected = *selected;
     let theme = &app.theme;
+    let tr = app.tr;
     let area = centered_rect(60, 60, frame.area());
+    // Values line up in one column after the widest label.
+    let label_width = SetupItem::ALL
+        .iter()
+        .map(|item| cells(item.label(tr)))
+        .fold(28, usize::max);
 
     // Entries come from SetupEntry::ALL — headers and items in display order.
-    let items: Vec<ListItem> = SetupEntry::ALL
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| match entry {
-            SetupEntry::Section(title) => {
-                let rule_len = 42usize.saturating_sub(title.len() + 4);
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("── {} ", title),
-                        Style::default()
-                            .fg(theme.meter_label)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("─".repeat(rule_len), Style::default().fg(theme.border)),
-                ]))
+    let mut items = TextLines::take();
+    for (idx, entry) in SetupEntry::ALL.iter().enumerate() {
+        match entry {
+            SetupEntry::Section(section) => {
+                let title = section.title(tr);
+                let rule_len = 42usize.saturating_sub(cells(title) + 4);
+                let heading = Style::default()
+                    .fg(theme.meter_label)
+                    .add_modifier(Modifier::BOLD);
+                items.push(heading, format_args!("── {title} "));
+                items.line(
+                    Style::default().fg(theme.border),
+                    &RULE[..rule_len * "─".len()],
+                );
             }
-            SetupEntry::Item(item) => ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("   {:<28} ", item.label()),
+            SetupEntry::Item(item) => {
+                items.push(
                     item_style(idx == selected, theme),
-                ),
-                Span::styled(
-                    setup_item_value(*item, app),
-                    Style::default().fg(theme.meter_value_ok),
-                ),
-            ])),
-        })
-        .collect();
-
-    let block = Block::default()
-        .title(" Setup (Enter to toggle, Esc to close) ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, selected, 0, 0);
+                    format_args!("   {} ", pad_cells(item.label(tr), label_width)),
+                );
+                let value = Style::default().fg(theme.meter_value_ok);
+                if *item == SetupItem::RefreshRate {
+                    items.line(value, format_args!("{} ms", app.config.refresh_rate_ms));
+                } else {
+                    items.line(value, setup_item_value(*item, app));
+                }
+            }
+        }
+    }
+    render_list_dialog(frame, app, area, tr.title_setup, items, selected, 0, 0);
 }
 
 /// The displayed value for a Setup row, read from live app/config state.
-fn setup_item_value(item: SetupItem, app: &App) -> String {
+fn setup_item_value(item: SetupItem, app: &App) -> &str {
+    let tr = app.tr;
     match item {
-        SetupItem::RefreshRate => format!("{} ms", app.config.refresh_rate_ms),
-        SetupItem::AutoUpdate => bool_to_str(app.config.auto_update),
-        SetupItem::MouseEnabled => bool_to_str(app.config.mouse_enabled),
-        SetupItem::CpuMeterMode => meter_mode_str(app.config.cpu_meter_mode),
-        SetupItem::MemoryMeterMode => meter_mode_str(app.config.memory_meter_mode),
-        SetupItem::GpuMeterMode => meter_mode_str(app.config.gpu_meter_mode),
-        SetupItem::NpuMeterMode => meter_mode_str(app.config.npu_meter_mode),
-        SetupItem::ShowKernelThreads => bool_to_str(app.config.show_kernel_threads),
-        SetupItem::ShowUserThreads => bool_to_str(app.config.show_user_threads),
-        SetupItem::ShowProgramPath => bool_to_str(app.config.show_program_path),
-        SetupItem::HighlightBasename => bool_to_str(app.config.highlight_basename),
-        SetupItem::HighlightNewProcesses => bool_to_str(app.config.highlight_new_processes),
-        SetupItem::HighlightLargeNumbers => bool_to_str(app.config.highlight_large_numbers),
-        SetupItem::IrixMode => bool_to_str(app.config.irix_mode),
-        SetupItem::CountCpusFromOne => bool_to_str(app.config.count_cpus_from_one),
-        SetupItem::TreeView => bool_to_str(app.tree_view),
-        SetupItem::ConfirmKill => bool_to_str(app.config.confirm_kill),
-        SetupItem::ColorScheme => app.config.color_scheme.name().to_string(),
-        SetupItem::ConfigureColumns => "→".to_string(),
-        SetupItem::GpuMeterAdapter => app
-            .config
-            .gpu_meter_adapter
-            .clone()
-            .unwrap_or_else(|| "Auto".to_string()),
-        SetupItem::ResetAllSettings => "⚠".to_string(),
+        SetupItem::RefreshRate => "", // a number, see `draw_setup`
+        SetupItem::AutoUpdate => yes_no(app.config.auto_update, tr),
+        SetupItem::MouseEnabled => yes_no(app.config.mouse_enabled, tr),
+        SetupItem::CpuMeterMode => meter_mode_name(app.config.cpu_meter_mode, tr),
+        SetupItem::MemoryMeterMode => meter_mode_name(app.config.memory_meter_mode, tr),
+        SetupItem::GpuMeterMode => meter_mode_name(app.config.gpu_meter_mode, tr),
+        SetupItem::NpuMeterMode => meter_mode_name(app.config.npu_meter_mode, tr),
+        SetupItem::ShowKernelThreads => yes_no(app.config.show_kernel_threads, tr),
+        SetupItem::ShowUserThreads => yes_no(app.config.show_user_threads, tr),
+        SetupItem::ShowProgramPath => yes_no(app.config.show_program_path, tr),
+        SetupItem::HighlightBasename => yes_no(app.config.highlight_basename, tr),
+        SetupItem::HighlightNewProcesses => yes_no(app.config.highlight_new_processes, tr),
+        SetupItem::HighlightLargeNumbers => yes_no(app.config.highlight_large_numbers, tr),
+        SetupItem::IrixMode => yes_no(app.config.irix_mode, tr),
+        SetupItem::CountCpusFromOne => yes_no(app.config.count_cpus_from_one, tr),
+        SetupItem::TreeView => yes_no(app.tree_view, tr),
+        SetupItem::ConfirmKill => yes_no(app.config.confirm_kill, tr),
+        SetupItem::Language => app.language.name,
+        SetupItem::ColorScheme => app.config.color_scheme.name(tr),
+        SetupItem::ConfigureColumns => "→",
+        SetupItem::GpuMeterAdapter => {
+            (app.config.gpu_meter_adapter.as_deref()).unwrap_or(tr.gpu_auto)
+        }
+        SetupItem::ResetAllSettings => "⚠",
     }
 }
 
-fn bool_to_str(val: bool) -> String {
-    if val {
-        "Yes".to_string()
-    } else {
-        "No".to_string()
-    }
+fn yes_no(value: bool, tr: &Strings) -> &'static str {
+    if value { tr.yes } else { tr.no }
 }
 
-fn meter_mode_str(mode: crate::config::MeterMode) -> String {
+fn meter_mode_name(mode: crate::config::MeterMode, tr: &Strings) -> &'static str {
     use crate::config::MeterMode;
     match mode {
-        MeterMode::Bar => "Bar".to_string(),
-        MeterMode::Text => "Text".to_string(),
-        MeterMode::Graph => "Graph".to_string(),
-        MeterMode::Hidden => "Hidden".to_string(),
+        MeterMode::Bar => tr.mode_bar,
+        MeterMode::Text => tr.mode_text,
+        MeterMode::Graph => tr.mode_graph,
+        MeterMode::Hidden => tr.mode_hidden,
     }
+}
+
+/// The process details as text, one `label  value` row per line.
+fn process_info_text(proc: &crate::system::ProcessInfo, tr: &Strings) -> impl std::fmt::Display {
+    let status_desc = match proc.status {
+        b'R' => tr.state_running,
+        b'S' => tr.state_sleeping,
+        b'D' => tr.state_disk_wait,
+        b'I' => tr.state_idle,
+        b'Z' => tr.state_zombie,
+        b'T' => tr.state_stopped,
+        b'?' => tr.state_not_exposed,
+        _ => tr.unknown,
+    };
+    let exe_path: &str = if proc.exe_path.is_empty() {
+        tr.info_access_denied
+    } else {
+        &proc.exe_path
+    };
+    let architecture = match proc.arch.as_str() {
+        "" => tr.info_native,
+        name => name,
+    };
+    let (elevated, shield) = if proc.is_elevated {
+        (tr.yes, " 🛡️")
+    } else {
+        (tr.no, "")
+    };
+    let (efficiency, leaf) = if proc.efficiency_mode {
+        (tr.yes, " 🌿")
+    } else if crate::system::efficiency_read_supported() {
+        (tr.no, "")
+    } else {
+        (tr.info_efficiency_unknown, "")
+    };
+    let tenths =
+        |value: f32| pooled_display(move |text| crate::numfmt::push_tenths(text, value, 0));
+    let bytes = |bytes: u64| pooled_display(move |text| crate::system::push_bytes(text, bytes));
+
+    std::fmt::from_fn(move |f| {
+        let mut first = true;
+        let mut section = |title: &str, rows: &[(&str, &dyn std::fmt::Display)]| {
+            if std::mem::take(&mut first) {
+                write!(f, " {title}\n\n")?;
+            } else {
+                write!(f, "\n{}\n\n{title}\n\n", &RULE[..55 * "─".len()])?;
+            }
+            for (label, value) in rows {
+                writeln!(f, "{} {value}", pad_cells(label, 15))?;
+            }
+            Ok(())
+        };
+        section(
+            tr.info_process,
+            &[
+                (tr.info_pid, &proc.pid),
+                (tr.info_parent_pid, &proc.parent_pid),
+                (tr.info_name, &proc.name),
+                (tr.info_user, &proc.user),
+                (
+                    tr.info_status,
+                    &format_args!("{} ({status_desc})", proc.status_char()),
+                ),
+                (tr.info_architecture, &architecture),
+            ],
+        )?;
+        section(
+            tr.info_scheduling,
+            &[
+                (tr.info_base_priority, &proc.priority),
+                (
+                    tr.info_priority_class,
+                    &crate::app::WindowsPriorityClass::from_base_priority(proc.priority).name(tr),
+                ),
+                (tr.info_elevated, &format_args!("{elevated}{shield}")),
+                (tr.info_efficiency, &format_args!("{efficiency}{leaf}")),
+            ],
+        )?;
+        section(
+            tr.info_resources,
+            &[
+                (tr.info_threads, &proc.thread_count),
+                (tr.info_handles, &proc.handle_count),
+                (
+                    tr.info_cpu_usage,
+                    &format_args!("{}%", tenths(proc.cpu_percent)),
+                ),
+                (
+                    tr.info_memory_usage,
+                    &format_args!("{}%", tenths(proc.mem_percent)),
+                ),
+                (tr.info_virtual_memory, &bytes(proc.virtual_mem)),
+                (tr.info_resident_memory, &bytes(proc.resident_mem)),
+                (tr.info_shared_memory, &bytes(proc.shared_mem)),
+                (tr.info_cpu_time, &proc.format_cpu_time()),
+            ],
+        )?;
+        section(
+            tr.info_disk,
+            &[
+                (
+                    tr.info_read_rate,
+                    &format_args!("{}/s", bytes(proc.io_read_rate)),
+                ),
+                (
+                    tr.info_write_rate,
+                    &format_args!("{}/s", bytes(proc.io_write_rate)),
+                ),
+                (tr.info_read_total, &bytes(proc.io_read_bytes)),
+                (tr.info_write_total, &bytes(proc.io_write_bytes)),
+            ],
+        )?;
+        section(
+            tr.info_accelerators,
+            &[
+                (
+                    tr.info_gpu_usage,
+                    &format_args!("{}%", tenths(proc.gpu_percent)),
+                ),
+                (tr.info_gpu_memory, &bytes(proc.gpu_memory)),
+                (
+                    tr.info_npu_usage,
+                    &format_args!("{}%", tenths(proc.npu_percent)),
+                ),
+                (tr.info_npu_memory, &bytes(proc.npu_memory)),
+            ],
+        )?;
+        section(tr.info_paths, &[])?;
+        write!(
+            f,
+            "{}\n   {exe_path}\n\n{}",
+            tr.info_executable, tr.info_hint
+        )
+    })
 }
 
 /// Draw process info dialog
@@ -889,173 +995,28 @@ pub fn draw_process_info(frame: &mut Frame, app: &mut App) {
     let area = centered_rect(70, 80, frame.area());
 
     // Use captured target to prevent race condition with list refresh
-    let content = {
-        let proc = &**target;
-        let status_desc = match proc.status {
-            b'R' => "Running",
-            b'S' => "Sleeping",
-            b'I' => "Idle",
-            b'Z' => "Zombie",
-            b'T' => "Stopped",
-            b'?' => "Unknown (not exposed by Windows native process query)",
-            _ => "Unknown",
-        };
-
-        let exe_display = if proc.exe_path.is_empty() {
-            "(access denied)".to_string()
-        } else {
-            proc.exe_path.to_string()
-        };
-
-        let arch_str = match proc.arch.as_str() {
-            "" => "Native",
-            s => s,
-        };
-
-        let elevated_str = if proc.is_elevated {
-            "Yes 🛡️"
-        } else {
-            "No"
-        };
-        let efficiency_str = if proc.efficiency_mode {
-            "Yes 🌿"
-        } else if !crate::system::efficiency_read_supported() {
-            "Unknown (unsupported on this OS)"
-        } else {
-            "No"
-        };
-
-        format!(
-            " PROCESS\n\
-             \n\
-             PID             {}\n\
-             Parent PID      {}\n\
-             Name            {}\n\
-             User            {}\n\
-             Status          {} ({})\n\
-             Architecture    {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             SCHEDULING\n\
-             \n\
-             Base Priority   {}\n\
-             Priority Class  {}\n\
-             Elevated        {}\n\
-             Efficiency Mode {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             RESOURCES\n\
-             \n\
-             Threads         {}\n\
-             Handles         {}\n\
-             CPU Usage       {}%\n\
-             Memory Usage    {}%\n\
-             Virtual Memory  {}\n\
-             Resident Memory {}\n\
-             Shared Memory   {}\n\
-             CPU Time        {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             DISK I/O\n\
-             \n\
-             Read Rate       {}/s\n\
-             Write Rate      {}/s\n\
-             Read (total)    {}\n\
-             Write (total)   {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             GPU & ACCELERATORS\n\
-             \n\
-             GPU Usage       {}%\n\
-             GPU Memory      {}\n\
-             NPU Usage       {}%\n\
-             NPU Memory      {}\n\
-             \n\
-             ───────────────────────────────────────────────────────\n\
-             \n\
-             PATHS\n\
-             \n\
-             Executable\n   {}\n\
-             \n\
-             Esc/q close   ↑/↓ PgUp/PgDn scroll",
-            proc.pid,
-            proc.parent_pid,
-            proc.name,
-            proc.user,
-            proc.status_char(),
-            status_desc,
-            arch_str,
-            proc.priority,
-            crate::app::WindowsPriorityClass::from_base_priority(proc.priority).name(),
-            elevated_str,
-            efficiency_str,
-            proc.thread_count,
-            proc.handle_count,
-            crate::numfmt::tenths_str(proc.cpu_percent, 0),
-            crate::numfmt::tenths_str(proc.mem_percent, 0),
-            format_bytes(proc.virtual_mem),
-            format_bytes(proc.resident_mem),
-            format_bytes(proc.shared_mem),
-            proc.format_cpu_time(),
-            format_bytes(proc.io_read_rate),
-            format_bytes(proc.io_write_rate),
-            format_bytes(proc.io_read_bytes),
-            format_bytes(proc.io_write_bytes),
-            crate::numfmt::tenths_str(proc.gpu_percent, 0),
-            format_bytes(proc.gpu_memory),
-            crate::numfmt::tenths_str(proc.npu_percent, 0),
-            format_bytes(proc.npu_memory),
-            exe_display,
-        )
-    };
-
+    let mut lines = TextLines::take();
     let wrap_width = area.width.saturating_sub(2) as usize;
-    let lines: Vec<Line> = content
-        .lines()
-        .flat_map(|line| wrap_text(line, wrap_width))
-        .map(Line::from)
-        .collect();
+    lines.wrapped(PLAIN, process_info_text(target, app.tr), wrap_width);
 
-    let block = Block::default()
-        .title(format!(" {} ", target.name))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    render_scrollable_dialog(
-        frame,
-        area,
-        block,
-        Style::default().fg(theme.text).bg(theme.background),
-        lines,
-        scroll,
-    );
+    render_scrollable_dialog(frame, area, &target.name, theme, lines, scroll);
     cache_dialog_geometry(app, area);
 }
 
 /// Draw error message
-pub fn draw_error(frame: &mut Frame, app: &mut App, error: &str) {
+pub fn draw_error(frame: &mut Frame, app: &mut App) {
     app.sync_error_scroll();
+    let Some((error, _)) = &app.last_error else {
+        return;
+    };
     let width = frame.area().width.min(60);
-    let lines: Vec<Line> = error
-        .lines()
-        .flat_map(|line| wrap_text(line, width.saturating_sub(2).max(1) as usize))
-        .map(Line::from)
-        .collect();
+    let mut lines = TextLines::take();
+    lines.wrapped(PLAIN, error, width.saturating_sub(2).max(1) as usize);
     let height = lines.len().saturating_add(3).min(u16::MAX as usize) as u16;
     let area = centered_rect_fixed(width, height, frame.area());
     let theme = &app.theme;
     let style = Style::default().fg(theme.failed_read).bg(theme.background);
-    let block = Block::default()
-        .title(" Error ")
-        .borders(Borders::ALL)
-        .border_style(style)
-        .style(style);
-    let inner = block.inner(area);
+    let inner = draw_box(frame, area, app.tr.title_error, style, style);
     let visible = if inner.height <= 1 {
         inner.height as usize
     } else {
@@ -1065,65 +1026,50 @@ pub fn draw_error(frame: &mut Frame, app: &mut App, error: &str) {
     app.error_scroll = app
         .error_scroll
         .min(lines.len().saturating_sub(visible.max(1)));
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
     let content_area = Rect {
         height: visible as u16,
         ..inner
     };
-    frame.render_widget(
-        Paragraph::new(
-            lines
-                .into_iter()
-                .skip(app.error_scroll)
-                .take(visible)
-                .collect::<Vec<_>>(),
-        )
-        .style(style),
-        content_area,
-    );
+    paint_lines(frame, content_area, style, &lines, app.error_scroll);
+    lines.recycle();
     if inner.height > 0 {
-        let hint = if width >= 50 {
-            "↑/↓ PgUp/PgDn scroll; other keys dismiss"
-        } else if width >= 24 {
-            "↑/↓ scroll; Esc close"
+        let (long, short) = (app.tr.error_hint, app.tr.error_hint_short);
+        let hint = if usize::from(width) >= 50.max(cells(long) + 2) {
+            long
+        } else if usize::from(width) >= 24.max(cells(short) + 2) {
+            short
         } else {
             "Esc"
         };
-        frame.render_widget(
-            Paragraph::new(hint).style(style),
-            Rect {
-                y: inner.y + inner.height - 1,
-                height: 1,
-                ..inner
-            },
-        );
+        let y = inner.y + inner.height - 1;
+        let buf = frame.buffer_mut();
+        buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
+        buf.set_spans(inner.x, y, &[Span::raw(hint)], PLAIN, inner.width);
     }
     cache_dialog_geometry(app, area);
 }
 
-fn truncate_str(s: &str, max_len: usize) -> String {
+/// `s` cut to `max_len` cells: what is left of it, and the ellipsis if it was
+/// cut.
+fn truncate_str(s: &str, max_len: usize) -> (&str, &'static str) {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 
     if s.width() <= max_len {
-        s.to_string()
-    } else if max_len == 0 {
-        String::new()
-    } else {
-        let mut result = String::with_capacity(max_len + 3);
-        let mut current_width = 0;
-        for c in s.graphemes(true) {
-            let char_width = c.width();
-            if current_width + char_width >= max_len {
-                result.push('\u{2026}'); // ellipsis
-                break;
-            }
-            result.push_str(c);
-            current_width += char_width;
-        }
-        result
+        return (s, "");
     }
+    if max_len == 0 {
+        return ("", "");
+    }
+    let mut current_width = 0;
+    for (index, c) in s.grapheme_indices(true) {
+        let char_width = c.width();
+        if current_width + char_width >= max_len {
+            return (&s[..index], "\u{2026}");
+        }
+        current_width += char_width;
+    }
+    (s, "")
 }
 
 /// Draw user selection dialog
@@ -1136,30 +1082,12 @@ pub fn draw_user_select(frame: &mut Frame, app: &mut App) {
     let num_items = users.len() + 1; // +1 for "All users"
     let area = centered_rect_fixed(35, (num_items + 2).min(20) as u16, frame.area());
 
-    let mut items: Vec<ListItem> = Vec::with_capacity(num_items);
-
-    // "All users" option
-    items.push(ListItem::new(Line::from(Span::styled(
-        " [All users]",
-        item_style(index == 0, theme),
-    ))));
-
-    // Individual users
-    for (idx, user) in users.iter().enumerate() {
-        items.push(ListItem::new(Line::from(Span::styled(
-            format!(" {}", user),
-            item_style(idx + 1 == index, theme),
-        ))));
+    let all = std::iter::once(app.tr.users_all);
+    let mut items = TextLines::take();
+    for (idx, user) in all.chain(users.iter().map(String::as_str)).enumerate() {
+        items.line(item_style(idx == index, theme), format_args!(" {user}"));
     }
-
-    let block = Block::default()
-        .title(" Filter by User ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, index, 0, 0);
+    render_list_dialog(frame, app, area, app.tr.title_users, items, index, 0, 0);
 }
 
 /// Explain that environment inspection is unavailable.
@@ -1167,48 +1095,60 @@ pub fn draw_environment(frame: &mut Frame, app: &mut App) {
     let DialogState::Environment { identity, .. } = &app.dialog else {
         return;
     };
-    let identity = *identity;
     let area = centered_rect(80, 80, frame.area());
-    let theme = app.theme.clone();
 
-    let content = app
-        .process_by_identity(identity)
-        .map(|proc| {
-            format!(
-                "{} (PID: {})\n\nEnvironment inspection is not implemented.\n\nPress Esc to close",
-                proc.name, proc.pid
-            )
-        })
-        .unwrap_or_else(|| {
-            "Environment inspection is not implemented.\n\nProcess is no longer available."
-                .to_string()
-        });
-
-    let wrap_width = area.width.saturating_sub(2) as usize;
-    let lines: Vec<Line> = content
-        .lines()
-        .flat_map(|line| wrap_text(line, wrap_width))
-        .map(Line::from)
-        .collect();
+    let tr = app.tr;
+    let width = area.width.saturating_sub(2) as usize;
+    let mut lines = TextLines::take();
+    if let Some(proc) = app.process_by_identity(*identity) {
+        lines.wrapped(
+            PLAIN,
+            format_args!("{} (PID: {})", proc.name, proc.pid),
+            width,
+        );
+        lines.end();
+        lines.wrapped(PLAIN, tr.environment_unavailable, width);
+        lines.end();
+        lines.wrapped(PLAIN, tr.environment_close, width);
+    } else {
+        lines.wrapped(PLAIN, tr.environment_unavailable, width);
+        lines.end();
+        lines.wrapped(PLAIN, tr.process_gone, width);
+    }
 
     let DialogState::Environment { scroll, .. } = &mut app.dialog else {
         return;
     };
-    let block = Block::default()
-        .title(" Environment ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    render_scrollable_dialog(
-        frame,
-        area,
-        block,
-        Style::default().fg(theme.text).bg(theme.background),
-        lines,
-        scroll,
-    );
+    render_scrollable_dialog(frame, area, tr.title_environment, &app.theme, lines, scroll);
     cache_dialog_geometry(app, area);
+}
+
+/// Draw the language picker
+pub fn draw_language(frame: &mut Frame, app: &mut App) {
+    let DialogState::Language { index, downloaded } = &app.dialog else {
+        return;
+    };
+    let index = *index;
+
+    let mut items = TextLines::take();
+    for (row, (language, downloaded)) in LANGUAGES.iter().zip(downloaded).enumerate() {
+        let style = item_style(row == index, &app.theme);
+        let marker = if language == app.language { "●" } else { " " };
+        items.push(style, format_args!(" {marker} {}", language.name));
+        if language.english_name != language.name {
+            items.push(style, format_args!(" - {}", language.english_name));
+        }
+        if !downloaded {
+            items.push(style, format_args!(" {}", app.tr.language_download));
+        }
+        items.end();
+    }
+    let area = centered_rect_fixed(
+        dialog_width(44, items.width(0..items.len())),
+        (items.len() + 2) as u16,
+        frame.area(),
+    );
+    render_list_dialog(frame, app, area, app.tr.title_language, items, index, 0, 0);
 }
 
 /// Draw color scheme selection dialog
@@ -1217,34 +1157,22 @@ pub fn draw_color_scheme(frame: &mut Frame, app: &mut App) {
         return;
     };
     let index = *index;
-    let theme = &app.theme;
     let schemes = ColorScheme::all();
     let area = centered_rect_fixed(30, (schemes.len() + 2) as u16, frame.area());
 
-    let items: Vec<ListItem> = schemes
-        .iter()
-        .enumerate()
-        .map(|(idx, scheme)| {
-            let indicator = if *scheme == app.config.color_scheme {
-                " ●"
-            } else {
-                "  "
-            };
-            ListItem::new(Line::from(vec![Span::styled(
-                format!("{} {}", indicator, scheme.name()),
-                item_style(idx == index, theme),
-            )]))
-        })
-        .collect();
-
-    let block = Block::default()
-        .title(" Color Scheme ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, index, 0, 0);
+    let mut items = TextLines::take();
+    for (idx, scheme) in schemes.iter().enumerate() {
+        let indicator = if *scheme == app.config.color_scheme {
+            " ●"
+        } else {
+            "  "
+        };
+        items.line(
+            item_style(idx == index, &app.theme),
+            format_args!("{indicator} {}", scheme.name(app.tr)),
+        );
+    }
+    render_list_dialog(frame, app, area, app.tr.title_colors, items, index, 0, 0);
 }
 
 /// Draw GPU meter adapter selection dialog
@@ -1253,39 +1181,23 @@ pub fn draw_gpu_select(frame: &mut Frame, app: &mut App) {
         return;
     };
     let index = *index;
-    let names = names.clone();
-    let theme = &app.theme;
-    let num = names.len() + 1;
-    let area = centered_rect_fixed(44, (num + 2).min(16) as u16, frame.area());
+    let area = centered_rect_fixed(44, (names.len() + 3).min(16) as u16, frame.area());
 
+    // "Automatic" is index 0, then the adapters.
     let current = app.config.gpu_meter_adapter.as_deref();
-    let mut items: Vec<ListItem> = Vec::with_capacity(num);
-    items.push(ListItem::new(Line::from(Span::styled(
-        format!(
-            "{} Auto (most VRAM)",
-            if current.is_none() { "●" } else { " " }
-        ),
-        item_style(index == 0, theme),
-    ))));
-    for (i, name) in names.iter().enumerate() {
-        let marker = if current == Some(name.as_str()) {
-            "●"
-        } else {
-            " "
-        };
-        items.push(ListItem::new(Line::from(Span::styled(
-            format!("{} {}", marker, name),
-            item_style(i + 1 == index, theme),
-        ))));
+    let auto = std::iter::once((current.is_none(), app.tr.gpu_auto_long));
+    let adapters = names
+        .iter()
+        .map(|name| (current == Some(name.as_str()), name.as_str()));
+    let mut items = TextLines::take();
+    for (i, (is_current, name)) in auto.chain(adapters).enumerate() {
+        let marker = if is_current { "●" } else { " " };
+        items.line(
+            item_style(i == index, &app.theme),
+            format_args!("{marker} {name}"),
+        );
     }
-
-    let block = Block::default()
-        .title(" GPU Meter Adapter ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, index, 0, 0);
+    render_list_dialog(frame, app, area, app.tr.title_gpu, items, index, 0, 0);
 }
 
 /// Draw wrapped executable path (arguments are not collected).
@@ -1293,48 +1205,26 @@ pub fn draw_command_wrap(frame: &mut Frame, app: &mut App) {
     let DialogState::CommandWrap { identity, .. } = &app.dialog else {
         return;
     };
-    let identity = *identity;
     let area = centered_rect(80, 70, frame.area());
-    let theme = app.theme.clone();
 
-    let text_lines = if let Some(proc) = app.process_by_identity(identity) {
-        let mut lines = vec![
-            format!("Process: {} (PID: {})", proc.name, proc.pid),
-            String::new(),
-            "Executable path (or process name):".to_string(),
-            String::new(),
-        ];
-
+    let tr = app.tr;
+    let mut lines = TextLines::take();
+    if let Some(proc) = app.process_by_identity(*identity) {
+        lines.line(PLAIN, fill(tr.path_process, &[&proc.name, &proc.pid]));
+        lines.end();
+        lines.line(PLAIN, tr.path_label);
+        lines.end();
         // The historical command field contains only an executable path/name.
-        let max_width = area.width.saturating_sub(4) as usize;
-        for segment in wrap_text(&proc.command, max_width) {
-            lines.push(format!("  {}", segment));
-        }
-
-        lines
+        let width = area.width.saturating_sub(4) as usize;
+        lines.wrapped_line(PLAIN, "  ", &proc.command, width);
     } else {
-        vec!["No process selected".to_string()]
-    };
-
-    let lines: Vec<Line> = text_lines.into_iter().map(Line::from).collect();
+        lines.line(PLAIN, tr.path_no_process);
+    }
 
     let DialogState::CommandWrap { scroll, .. } = &mut app.dialog else {
         return;
     };
-    let block = Block::default()
-        .title(" Executable Path (w to close) ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    render_scrollable_dialog(
-        frame,
-        area,
-        block,
-        Style::default().fg(theme.text).bg(theme.background),
-        lines,
-        scroll,
-    );
+    render_scrollable_dialog(frame, area, tr.title_path, &app.theme, lines, scroll);
     cache_dialog_geometry(app, area);
 }
 
@@ -1348,51 +1238,39 @@ pub fn draw_column_config(frame: &mut Frame, app: &mut App) {
     let columns = SortColumn::all();
     let area = centered_rect_fixed(50, (columns.len() + 4) as u16, frame.area());
 
-    let mut items: Vec<ListItem> = columns
-        .iter()
-        .enumerate()
-        .map(|(idx, col)| {
-            let col_name = col.name();
-            let is_visible = app.is_column_visible_in_active_tab(col_name);
-            let checkbox = if is_visible { "[✓]" } else { "[ ]" };
-            // Show position in visible order if visible
-            let order_str = if let Some(pos) = app.column_position_in_active_tab(col_name) {
-                format!("{:>2}", pos + 1)
-            } else {
-                "  ".to_string()
-            };
-            let style = if idx == index {
-                selected_style(theme)
-            } else if is_visible {
-                Style::default()
-                    .fg(theme.meter_value_ok)
-                    .bg(theme.background)
-            } else {
-                Style::default().fg(theme.text_dim).bg(theme.background)
-            };
-            ListItem::new(Line::from(vec![Span::styled(
-                format!("{} {} {}", order_str, checkbox, col_name),
-                style,
-            )]))
-        })
-        .collect();
+    let mut items = TextLines::take();
+    for (idx, col) in columns.iter().enumerate() {
+        let position = app.column_position_in_active_tab(col.name());
+        let is_visible = app.is_column_visible_in_active_tab(col.name());
+        let style = checkbox_style(idx == index, is_visible, theme);
+        // Show position in visible order if visible
+        match position {
+            Some(position) => items.push(style, format_args!("{:>2}", position + 1)),
+            None => items.push(style, "  "),
+        }
+        let checkbox = if is_visible { "[✓]" } else { "[ ]" };
+        items.line(style, format_args!(" {checkbox} {}", col.label(app.tr)));
+    }
 
     // Add help text at bottom (pinned as footer rows so it stays visible while
     // the column list scrolls on short terminals).
-    items.push(ListItem::new(Line::from("")));
-    items.push(ListItem::new(Line::from(vec![Span::styled(
-        "Shift+↑↓ to reorder",
-        Style::default().fg(theme.text_dim),
-    )])));
+    items.end();
+    items.line(Style::default().fg(theme.text_dim), app.tr.columns_hint);
 
-    let block = Block::default()
-        .title(" Columns (Space to toggle) ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
+    render_list_dialog(frame, app, area, app.tr.title_columns, items, index, 0, 2);
+}
 
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, index, 0, 2);
+/// Style of a list item with a checkbox.
+fn checkbox_style(is_selected: bool, is_checked: bool, theme: &Theme) -> Style {
+    if is_selected {
+        selected_style(theme)
+    } else if is_checked {
+        Style::default()
+            .fg(theme.meter_value_ok)
+            .bg(theme.background)
+    } else {
+        Style::default().fg(theme.text_dim).bg(theme.background)
+    }
 }
 
 /// Draw CPU affinity dialog
@@ -1412,110 +1290,40 @@ pub fn draw_affinity(frame: &mut Frame, app: &mut App) {
     let height = (cpu_count + 4).min(20) as u16;
     let area = centered_rect_fixed(35, height, frame.area());
 
-    // Display the captured target, matching the process apply_affinity() acts on.
-    let proc_name = app
-        .process_by_identity(identity)
-        .map(|p| format!("{} (PID: {})", p.name, p.pid))
-        .unwrap_or_else(|| "Unknown".to_string());
-
     let theme = &app.theme;
 
     // Rows 0 and 1 (process name + blank) are pinned header rows; the CPU rows
     // that follow are the selectable region, so the navigable `selected` (a CPU
     // index) maps to item index `selected + 2`.
-    let mut items: Vec<ListItem> = vec![ListItem::new(Line::from(vec![Span::styled(
-        proc_name,
-        Style::default().fg(theme.meter_label).bg(theme.background),
-    )]))];
-
-    items.push(ListItem::new(Line::from("")));
+    let mut items = TextLines::take();
+    let heading = Style::default().fg(theme.meter_label).bg(theme.background);
+    // Display the captured target, matching the process apply_affinity() acts on.
+    match app.process_by_identity(identity) {
+        Some(p) => items.line(heading, format_args!("{} (PID: {})", p.name, p.pid)),
+        None => items.line(heading, app.tr.unknown),
+    }
+    items.end();
 
     for cpu_idx in 0..cpu_count {
         let is_set = cpu_idx < 64 && (mask & (1u64 << cpu_idx)) != 0;
         let checkbox = if is_set { "[✓]" } else { "[ ]" };
-        let style = if cpu_idx == selected {
-            selected_style(theme)
-        } else if is_set {
-            Style::default()
-                .fg(theme.meter_value_ok)
-                .bg(theme.background)
-        } else {
-            Style::default().fg(theme.text_dim).bg(theme.background)
-        };
-        items.push(ListItem::new(Line::from(vec![Span::styled(
-            format!("{} CPU {}", checkbox, cpu_idx),
-            style,
-        )])));
+        items.line(
+            checkbox_style(cpu_idx == selected, is_set, theme),
+            format_args!("{checkbox} {} {cpu_idx}", app.tr.meter_cpu),
+        );
     }
 
-    let block = Block::default()
-        .title(" CPU Affinity ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-
-    let style = Style::default().fg(theme.text).bg(theme.background);
-    render_list_dialog(frame, app, area, block, style, items, selected + 2, 2, 0);
+    let title = app.tr.title_affinity;
+    render_list_dialog(frame, app, area, title, items, selected + 2, 2, 0);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::wrap_text;
-
     #[test]
     fn input_and_dialog_truncation_keep_whole_graphemes() {
         let text = "x👍🏽A";
-        assert_eq!(super::input_window(text, text.len(), 3), ("👍🏽A".into(), 3));
-        assert_eq!(super::input_window("👍🏽", "👍🏽".len(), 1), (String::new(), 0));
-        assert_eq!(super::truncate_str("👍🏽AB", 3), "👍🏽…");
-        assert_eq!(wrap_text("👍🏽AB", 2), ["👍🏽", "AB"]);
-    }
-
-    #[test]
-    fn wrap_text_short_line_unchanged() {
-        assert_eq!(wrap_text("hello world", 20), vec!["hello world"]);
-        assert_eq!(wrap_text("", 10), vec![""]);
-        // Internal alignment spacing survives when no wrapping is needed
-        assert_eq!(
-            wrap_text("PID             123", 40),
-            vec!["PID             123"]
-        );
-    }
-
-    #[test]
-    fn wrap_text_exact_width() {
-        assert_eq!(wrap_text("abcde", 5), vec!["abcde"]);
-    }
-
-    #[test]
-    fn wrap_text_wraps_at_word_boundaries() {
-        assert_eq!(wrap_text("foo bar baz", 7), vec!["foo bar", " baz"]);
-    }
-
-    #[test]
-    fn wrap_text_hard_splits_long_words() {
-        assert_eq!(
-            wrap_text("C:\\averyveryverylongpath", 10),
-            vec!["C:\\averyve", "ryverylong", "path"]
-        );
-    }
-
-    #[test]
-    fn wrap_text_preserves_indent() {
-        assert_eq!(
-            wrap_text("   foo bar baz", 7),
-            vec!["   foo ", "   bar ", "   baz"]
-        );
-    }
-
-    #[test]
-    fn wrap_text_zero_width_is_passthrough() {
-        assert_eq!(wrap_text("abc", 0), vec!["abc"]);
-    }
-
-    #[test]
-    fn wrap_text_wide_chars() {
-        // Each ideograph is two columns wide, so only two fit in four columns
-        assert_eq!(wrap_text("日日日", 4), vec!["日日", "日"]);
+        assert_eq!(super::input_window(text, text.len(), 3), ("👍🏽A", 3));
+        assert_eq!(super::input_window("👍🏽", "👍🏽".len(), 1), ("", 0));
+        assert_eq!(super::truncate_str("👍🏽AB", 3), ("👍🏽", "…"));
     }
 }

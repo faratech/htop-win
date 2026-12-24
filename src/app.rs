@@ -1,8 +1,10 @@
 use crate::config::Config;
+use crate::i18n::{EN, LANGUAGES, Language, Strings, fill, pack};
 use crate::system::{ProcessIdentity, ProcessInfo, SystemMetrics};
 use crate::terminal::Rect;
 use crate::ui::colors::Theme;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 // ============================================================================
@@ -87,26 +89,26 @@ impl WindowsPriorityClass {
     }
 
     /// Display name for the priority class
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self, tr: &Strings) -> &'static str {
         match self {
-            WindowsPriorityClass::Idle => "Idle",
-            WindowsPriorityClass::BelowNormal => "Below Normal",
-            WindowsPriorityClass::Normal => "Normal",
-            WindowsPriorityClass::AboveNormal => "Above Normal",
-            WindowsPriorityClass::High => "High",
-            WindowsPriorityClass::Realtime => "Realtime",
+            WindowsPriorityClass::Idle => tr.priority_idle,
+            WindowsPriorityClass::BelowNormal => tr.priority_below_normal,
+            WindowsPriorityClass::Normal => tr.priority_normal,
+            WindowsPriorityClass::AboveNormal => tr.priority_above_normal,
+            WindowsPriorityClass::High => tr.priority_high,
+            WindowsPriorityClass::Realtime => tr.priority_realtime,
         }
     }
 
-    /// Short display name for column display (max 6 chars)
-    pub fn short_name(&self) -> &'static str {
+    /// Short display name for the process table (max 6 cells)
+    pub fn short_name(&self, tr: &Strings) -> &'static str {
         match self {
-            WindowsPriorityClass::Idle => "Idle",
-            WindowsPriorityClass::BelowNormal => "BelowN",
-            WindowsPriorityClass::Normal => "Normal",
-            WindowsPriorityClass::AboveNormal => "AboveN",
-            WindowsPriorityClass::High => "High",
-            WindowsPriorityClass::Realtime => "Rltm",
+            WindowsPriorityClass::Idle => tr.class_idle,
+            WindowsPriorityClass::BelowNormal => tr.class_below_normal,
+            WindowsPriorityClass::Normal => tr.class_normal,
+            WindowsPriorityClass::AboveNormal => tr.class_above_normal,
+            WindowsPriorityClass::High => tr.class_high,
+            WindowsPriorityClass::Realtime => tr.class_realtime,
         }
     }
 
@@ -180,9 +182,9 @@ impl UIRegion {
 }
 
 /// Bounds of a single column in the process list header
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ColumnBounds {
-    pub column: Option<SortColumn>,
+    pub column: SortColumn,
     pub x: u16,
     pub width: u16,
 }
@@ -285,12 +287,12 @@ impl UIBounds {
             let is_last = i == self.columns.len() - 1;
             if is_last {
                 if x >= col.x {
-                    return col.column;
+                    return Some(col.column);
                 }
             } else {
                 let col_end = col.x.saturating_add(col.width);
                 if x >= col.x && x < col_end {
-                    return col.column;
+                    return Some(col.column);
                 }
             }
         }
@@ -444,6 +446,41 @@ impl SortColumn {
         }
     }
 
+    /// The heading shown for this column in the current language.
+    pub fn label(&self, tr: &Strings) -> &'static str {
+        match self {
+            SortColumn::Pid => tr.col_pid,
+            SortColumn::PPid => tr.col_ppid,
+            SortColumn::User => tr.col_user,
+            SortColumn::Priority => tr.col_priority,
+            SortColumn::PriorityClass => tr.col_class,
+            SortColumn::Threads => tr.col_threads,
+            SortColumn::Virt => tr.col_virtual,
+            SortColumn::Res => tr.col_resident,
+            SortColumn::Shr => tr.col_shared,
+            SortColumn::Status => tr.col_status,
+            SortColumn::Cpu => tr.col_cpu,
+            SortColumn::Mem => tr.col_memory,
+            SortColumn::Time => tr.col_time,
+            SortColumn::StartTime => tr.col_start,
+            SortColumn::Command => tr.col_command,
+            SortColumn::Elevated => tr.col_elevated,
+            SortColumn::Arch => tr.col_arch,
+            SortColumn::Efficiency => tr.col_efficiency,
+            SortColumn::HandleCount => tr.col_handles,
+            SortColumn::IoRate => tr.col_io_rate,
+            SortColumn::IoReadRate => tr.col_io_read_rate,
+            SortColumn::IoWriteRate => tr.col_io_write_rate,
+            SortColumn::IoRead => tr.col_io_read,
+            SortColumn::IoWrite => tr.col_io_write,
+            SortColumn::Gpu => tr.col_gpu,
+            SortColumn::GpuMem => tr.col_gpu_memory,
+            SortColumn::Npu => tr.col_npu,
+            SortColumn::NpuMem => tr.col_npu_memory,
+        }
+    }
+
+    /// The column's identifier in config.json and `--sort`: never translated.
     pub fn name(&self) -> &'static str {
         match self {
             SortColumn::Pid => "PID",
@@ -513,7 +550,7 @@ impl SortColumn {
         }
     }
 
-    /// Get the display width for this column (must match ui/process_list.rs column_width)
+    /// The width this column's values need.
     pub fn width(&self) -> u16 {
         match self {
             SortColumn::Pid => 7,
@@ -580,23 +617,54 @@ impl ScreenTab {
             sort_ascending: false,
         }
     }
+
+    /// The tab's name as shown. Only the built-in names are translated: any
+    /// other is one the user wrote into config.json.
+    pub fn title<'a>(&'a self, tr: &Strings) -> &'a str {
+        match self.name.as_str() {
+            "Main" => tr.tab_main,
+            "I/O" => tr.tab_io,
+            name => name,
+        }
+    }
 }
 
 /// One entry in the F2 Setup dialog (either a category section header or an interactive setting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SetupEntry {
-    Section(&'static str),
+    Section(SetupSection),
     Item(SetupItem),
+}
+
+/// Category headers of the F2 Setup dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetupSection {
+    General,
+    Processes,
+    Meters,
+    Safety,
+}
+
+impl SetupSection {
+    pub fn title(self, tr: &Strings) -> &'static str {
+        match self {
+            SetupSection::General => tr.section_general,
+            SetupSection::Processes => tr.section_processes,
+            SetupSection::Meters => tr.section_meters,
+            SetupSection::Safety => tr.section_safety,
+        }
+    }
 }
 
 impl SetupEntry {
     pub const ALL: &'static [SetupEntry] = &[
-        SetupEntry::Section("General"),
+        SetupEntry::Section(SetupSection::General),
         SetupEntry::Item(SetupItem::RefreshRate),
         SetupEntry::Item(SetupItem::AutoUpdate),
         SetupEntry::Item(SetupItem::MouseEnabled),
+        SetupEntry::Item(SetupItem::Language),
         SetupEntry::Item(SetupItem::ColorScheme),
-        SetupEntry::Section("Process Display"),
+        SetupEntry::Section(SetupSection::Processes),
         SetupEntry::Item(SetupItem::TreeView),
         SetupEntry::Item(SetupItem::ShowProgramPath),
         SetupEntry::Item(SetupItem::HighlightBasename),
@@ -607,13 +675,13 @@ impl SetupEntry {
         SetupEntry::Item(SetupItem::IrixMode),
         SetupEntry::Item(SetupItem::CountCpusFromOne),
         SetupEntry::Item(SetupItem::ConfigureColumns),
-        SetupEntry::Section("Meters & Hardware"),
+        SetupEntry::Section(SetupSection::Meters),
         SetupEntry::Item(SetupItem::CpuMeterMode),
         SetupEntry::Item(SetupItem::MemoryMeterMode),
         SetupEntry::Item(SetupItem::GpuMeterMode),
         SetupEntry::Item(SetupItem::GpuMeterAdapter),
         SetupEntry::Item(SetupItem::NpuMeterMode),
-        SetupEntry::Section("Safety & Maintenance"),
+        SetupEntry::Section(SetupSection::Safety),
         SetupEntry::Item(SetupItem::ConfirmKill),
         SetupEntry::Item(SetupItem::ResetAllSettings),
     ];
@@ -629,6 +697,7 @@ pub enum SetupItem {
     RefreshRate,
     AutoUpdate,
     MouseEnabled,
+    Language,
     ColorScheme,
 
     // Process Display
@@ -661,6 +730,7 @@ impl SetupItem {
         SetupItem::RefreshRate,
         SetupItem::AutoUpdate,
         SetupItem::MouseEnabled,
+        SetupItem::Language,
         SetupItem::ColorScheme,
         SetupItem::TreeView,
         SetupItem::ShowProgramPath,
@@ -681,29 +751,30 @@ impl SetupItem {
         SetupItem::ResetAllSettings,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, tr: &Strings) -> &'static str {
         match self {
-            SetupItem::RefreshRate => "Refresh rate",
-            SetupItem::AutoUpdate => "Automatic updates",
-            SetupItem::MouseEnabled => "Mouse support",
-            SetupItem::ColorScheme => "Color scheme",
-            SetupItem::TreeView => "Tree view",
-            SetupItem::ShowProgramPath => "Show program path",
-            SetupItem::HighlightBasename => "Highlight program basename",
-            SetupItem::ShowUserThreads => "Show user threads",
-            SetupItem::ShowKernelThreads => "Show kernel threads",
-            SetupItem::HighlightNewProcesses => "Highlight new processes",
-            SetupItem::HighlightLargeNumbers => "Highlight large numbers",
-            SetupItem::IrixMode => "Irix CPU% mode (N×100%)",
-            SetupItem::CountCpusFromOne => "Count CPUs from 1",
-            SetupItem::ConfigureColumns => "Configure columns",
-            SetupItem::CpuMeterMode => "CPU meter mode",
-            SetupItem::MemoryMeterMode => "Memory meter mode",
-            SetupItem::GpuMeterMode => "GPU meter mode",
-            SetupItem::GpuMeterAdapter => "GPU meter adapter",
-            SetupItem::NpuMeterMode => "NPU meter mode",
-            SetupItem::ConfirmKill => "Confirm force terminate",
-            SetupItem::ResetAllSettings => "Reset all settings",
+            SetupItem::RefreshRate => tr.setup_refresh_rate,
+            SetupItem::AutoUpdate => tr.setup_auto_update,
+            SetupItem::MouseEnabled => tr.setup_mouse,
+            SetupItem::Language => tr.setup_language,
+            SetupItem::ColorScheme => tr.setup_color_scheme,
+            SetupItem::TreeView => tr.setup_tree_view,
+            SetupItem::ShowProgramPath => tr.setup_program_path,
+            SetupItem::HighlightBasename => tr.setup_highlight_basename,
+            SetupItem::ShowUserThreads => tr.setup_user_threads,
+            SetupItem::ShowKernelThreads => tr.setup_kernel_threads,
+            SetupItem::HighlightNewProcesses => tr.setup_highlight_new,
+            SetupItem::HighlightLargeNumbers => tr.setup_highlight_large,
+            SetupItem::IrixMode => tr.setup_irix_mode,
+            SetupItem::CountCpusFromOne => tr.setup_count_from_one,
+            SetupItem::ConfigureColumns => tr.setup_columns,
+            SetupItem::CpuMeterMode => tr.setup_cpu_meter,
+            SetupItem::MemoryMeterMode => tr.setup_memory_meter,
+            SetupItem::GpuMeterMode => tr.setup_gpu_meter,
+            SetupItem::GpuMeterAdapter => tr.setup_gpu_adapter,
+            SetupItem::NpuMeterMode => tr.setup_npu_meter,
+            SetupItem::ConfirmKill => tr.setup_confirm_kill,
+            SetupItem::ResetAllSettings => tr.setup_reset,
         }
     }
 
@@ -825,6 +896,17 @@ pub struct CliPreservedConfig {
     pub tab0_sort: Option<(SortColumn, bool)>,
 }
 
+/// A language pack on its way from GitHub (see `App::poll_language`).
+pub struct LanguageDownload {
+    language: &'static Language,
+    /// Replaces an older copy of the pack in use: succeed or fail silently.
+    refresh: bool,
+    /// Make it the saved language once it arrives (not for `--lang`).
+    save: bool,
+    /// None until the main loop has started the download.
+    result: Option<std::sync::mpsc::Receiver<Result<&'static Strings, String>>>,
+}
+
 /// DFS work item for `build_tree`.
 #[derive(Debug)]
 struct PendingNode {
@@ -916,6 +998,13 @@ pub enum DialogState {
     },
     ColorScheme {
         index: usize,
+    },
+    /// Language picker (from Setup).
+    Language {
+        index: usize,
+        /// Per `LANGUAGES` entry: usable without a download. Read once when
+        /// the picker opens.
+        downloaded: Vec<bool>,
     },
     /// GPU adapter selector for the meter (index 0 = Auto, then `names`).
     GpuSelect {
@@ -1125,6 +1214,13 @@ pub struct App {
 
     /// Original persisted config fields overridden by CLI flags for this session.
     pub cli_preserved: CliPreservedConfig,
+    /// UI text in the active language (English until a pack is loaded).
+    pub tr: &'static Strings,
+    /// The language `tr` is in.
+    pub language: &'static Language,
+    /// Status-line hint that Windows' own language is available in F2.
+    pub language_hint: Option<&'static str>,
+    language_download: Option<LanguageDownload>,
 
     /// Horizontal scroll offset (in columns) for wide Command column entries.
     pub command_scroll: usize,
@@ -1158,7 +1254,7 @@ fn next_char_boundary(buffer: &str, cursor: usize) -> usize {
         .unwrap_or(buffer.len())
 }
 
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
+fn copy_to_clipboard(text: &str, tr: &Strings) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::io::Write;
@@ -1168,29 +1264,31 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("Failed to run clip: {}", e))?;
+            .map_err(|e| fill(tr.clip_not_started, &[&e]).to_string())?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
         let status = child
             .wait()
-            .map_err(|e| format!("Failed waiting for clip: {}", e))?;
+            .map_err(|e| fill(tr.clip_not_finished, &[&e]).to_string())?;
         if !status.success() {
-            return Err("clip command failed".to_string());
+            return Err(tr.clip_failed.to_string());
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = text;
+        let _ = (text, tr);
         Ok(())
     }
 }
 
 impl App {
-    fn readonly_blocked(&mut self, action: &str) -> bool {
+    /// Report `message` (one of the `readonly_*` strings) if process changes
+    /// are disabled.
+    fn readonly_blocked(&mut self, message: &'static str) -> bool {
         if self.runtime_readonly || self.config.readonly {
-            self.last_error = Some((format!("Readonly mode: cannot {action}"), Instant::now()));
+            self.last_error = Some((message.to_string(), Instant::now()));
             true
         } else {
             false
@@ -1292,6 +1390,10 @@ impl App {
             active_tab: 0,
             runtime_readonly: false,
             cli_preserved: CliPreservedConfig::default(),
+            tr: &EN,
+            language: Language::english(),
+            language_hint: None,
+            language_download: None,
             command_scroll: 0,
         }
     }
@@ -1356,10 +1458,7 @@ impl App {
         if let Some(tab) = self.screen_tabs.get_mut(self.active_tab) {
             if let Some(pos) = tab.columns.iter().position(|c| c == column) {
                 if tab.columns.len() == 1 {
-                    self.last_error = Some((
-                        "At least one process column must remain visible".to_string(),
-                        Instant::now(),
-                    ));
+                    self.last_error = Some((self.tr.last_column.to_string(), Instant::now()));
                     return false;
                 }
                 tab.columns.remove(pos);
@@ -1508,7 +1607,10 @@ impl App {
             Err(error) => {
                 self.config_dirty = true;
                 self.config_save_failed = true;
-                self.last_error = Some((format!("Failed to save config: {error}"), Instant::now()));
+                self.last_error = Some((
+                    fill(self.tr.save_failed, &[&error]).to_string(),
+                    Instant::now(),
+                ));
                 false
             }
         }
@@ -1562,12 +1664,162 @@ impl App {
     /// Reset persisted preferences while preserving immutable runtime policy.
     pub fn reset_settings(&mut self) {
         self.cli_preserved = CliPreservedConfig::default();
+        // Not a display preference: a reset must not leave someone in a
+        // language they cannot read.
+        let language = self.config.language.take();
         self.config.reset_to_defaults();
+        self.config.language = language;
         self.reset_screen_tabs();
         self.apply_config_to_live_state();
         self.mark_config_dirty();
         self.save_config();
-        self.status_message = Some(("Settings reset to defaults".to_string(), Instant::now()));
+        self.status_message = Some((self.tr.settings_reset.to_string(), Instant::now()));
+    }
+
+    // =========================================================================
+    // Language
+    // =========================================================================
+
+    /// Set the language at startup: `--lang` for this session, else the saved
+    /// choice, else English. `windows` lists Windows' display languages.
+    pub fn start_language(&mut self, cli: Option<&'static Language>, windows: &[String]) {
+        let saved = self.config.language.as_deref();
+        if let Some(language) = cli.or_else(|| saved.and_then(Language::from_tag)) {
+            self.use_language(language, false);
+        } else if saved.is_none() {
+            self.language_hint = pack::detect(windows)
+                .filter(|language| !language.is_built_in())
+                .map(|language| language.hint);
+        }
+    }
+
+    /// Switch to the language picked in F2 and remember it.
+    pub fn choose_language(&mut self, language: &'static Language) {
+        self.use_language(language, true);
+    }
+
+    /// Switch to `language`, downloading its pack first if there is no copy.
+    fn use_language(&mut self, language: &'static Language, save: bool) {
+        self.language_download = None; // a newer choice replaces a pending one
+        let Some(strings) = pack::load_cached(language) else {
+            self.status_message = Some((
+                fill(self.tr.language_downloading, &[&language.name]).to_string(),
+                Instant::now(),
+            ));
+            self.language_download = Some(LanguageDownload {
+                language,
+                refresh: false,
+                save,
+                result: None,
+            });
+            return;
+        };
+        self.set_language(language, strings, save);
+        // If it is an older version's pack, fetch this version's, unless that
+        // would be a background update the user turned off.
+        if !language.is_built_in() && (save || self.config.auto_update) {
+            self.language_download = Some(LanguageDownload {
+                language,
+                refresh: true,
+                save: false,
+                result: None,
+            });
+        }
+    }
+
+    /// Show `strings` from now on.
+    pub fn set_language(
+        &mut self,
+        language: &'static Language,
+        strings: &'static Strings,
+        save: bool,
+    ) {
+        // This message is recognized by its text when the user list opens.
+        let loading_owners = self
+            .status_message
+            .as_ref()
+            .is_some_and(|(message, _)| message == self.tr.owners_loading);
+        self.tr = strings;
+        self.language = language;
+        self.language_hint = None;
+        if loading_owners {
+            self.status_message = Some((strings.owners_loading.to_string(), Instant::now()));
+        }
+        if save {
+            self.config.language = Some(language.tag.to_string());
+            self.mark_config_dirty();
+            self.save_config();
+            self.status_message = Some((
+                fill(strings.language_set, &[&language.name]).to_string(),
+                Instant::now(),
+            ));
+        }
+    }
+
+    /// Start a requested pack download, or apply a finished one. `wake` is
+    /// called from the download thread when it finishes. Returns true if the
+    /// screen needs a redraw.
+    pub fn poll_language(&mut self, wake: impl Fn() + Send + 'static) -> bool {
+        let Some(download) = &mut self.language_download else {
+            return false;
+        };
+        let (language, refresh) = (download.language, download.refresh);
+        let Some(receiver) = &download.result else {
+            // Nobody waits for a refresh, so it must not delay the first frame.
+            if refresh && self.iteration_count == 0 {
+                return false;
+            }
+            let (sender, receiver) = std::sync::mpsc::channel();
+            download.result = Some(receiver);
+            std::thread::spawn(move || {
+                if refresh && pack::is_current(language) {
+                    return;
+                }
+                let _ = sender.send(pack::download(language));
+                wake();
+            });
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.language_download = None; // the copy was current
+                return false;
+            }
+        };
+        let save = download.save;
+        self.language_download = None;
+        match result {
+            Ok(strings) => self.set_language(language, strings, save),
+            Err(_) if refresh => return false,
+            Err(error) => {
+                self.status_message = None;
+                self.last_error = Some((
+                    fill(self.tr.language_failed, &[&language.name, &error]).to_string(),
+                    Instant::now(),
+                ));
+            }
+        }
+        true
+    }
+
+    /// The user is waiting for a language pack.
+    pub fn is_downloading_language(&self) -> bool {
+        self.language_download
+            .as_ref()
+            .is_some_and(|download| !download.refresh)
+    }
+
+    /// Open the language picker on the active language.
+    pub fn enter_language_mode(&mut self) {
+        self.dialog = DialogState::Language {
+            index: LANGUAGES
+                .iter()
+                .position(|language| language == self.language)
+                .unwrap_or(0),
+            downloaded: LANGUAGES.iter().map(Language::is_downloaded).collect(),
+        };
     }
 
     // =========================================================================
@@ -1673,14 +1925,10 @@ impl App {
     pub fn toggle_header(&mut self) {
         self.show_header = !self.show_header;
         if !self.show_header {
-            self.status_message = Some((
-                "Header hidden - press # to restore".to_string(),
-                Instant::now(),
-            ));
+            self.status_message = Some((self.tr.header_hidden.to_string(), Instant::now()));
         } else if self.config.rescue_hidden_meters() {
             self.save_config();
-            self.status_message =
-                Some(("Hidden header meters restored".to_string(), Instant::now()));
+            self.status_message = Some((self.tr.header_restored.to_string(), Instant::now()));
         }
     }
 
@@ -1771,7 +2019,7 @@ impl App {
 
     /// Enter kill mode and capture the target process
     pub fn enter_kill_mode(&mut self) {
-        if self.readonly_blocked("kill processes") {
+        if self.readonly_blocked(self.tr.readonly_kill) {
             return;
         }
         let request = if self.tagged_pids.is_empty() {
@@ -1806,7 +2054,7 @@ impl App {
                     .map(|process| TerminationTarget::from(*process))
                     .unwrap_or_else(|| TerminationTarget {
                         identity: *identity,
-                        name: "(unavailable)".to_string(),
+                        name: self.tr.kill_unavailable.to_string(),
                         command: String::new(),
                     })
             })
@@ -1821,7 +2069,7 @@ impl App {
     /// higher (+1), F8/`[` one lower (-1), matching htop's Nice -/Nice + keys
     /// — so pressing Enter applies that step (issue #26).
     pub fn enter_priority_mode(&mut self, step: i32) {
-        if self.readonly_blocked("change process priority") {
+        if self.readonly_blocked(self.tr.readonly_priority) {
             return;
         }
         if let Some(proc) = self.selected_process() {
@@ -2866,12 +3114,12 @@ impl App {
         self.config.irix_mode = !self.config.irix_mode;
         crate::system::set_irix_mode(self.config.irix_mode);
         self.mark_config_dirty();
-        let label = if self.config.irix_mode {
-            "Irix mode (100% per core)"
+        let message = if self.config.irix_mode {
+            self.tr.cpu_mode_irix
         } else {
-            "Solaris mode (100% total)"
+            self.tr.cpu_mode_solaris
         };
-        self.status_message = Some((format!("CPU%: {label}"), Instant::now()));
+        self.status_message = Some((message.to_string(), Instant::now()));
     }
 
     /// Set sort column
@@ -3029,7 +3277,7 @@ impl App {
 
     /// Suspend the process(es) captured in the Kill dialog (`SIGSTOP` equivalent).
     pub fn suspend_target_process(&mut self) {
-        if self.readonly_blocked("suspend processes") {
+        if self.readonly_blocked(self.tr.readonly_suspend) {
             return;
         }
         let DialogState::Kill { request } = &self.dialog else {
@@ -3046,10 +3294,11 @@ impl App {
                 }
                 Err(error) => {
                     self.last_error = Some((
-                        format!(
-                            "Failed to suspend {} ({}): {}",
-                            target.name, target.identity.pid, error
-                        ),
+                        fill(
+                            self.tr.suspend_failed,
+                            &[&target.name, &target.identity.pid, &error],
+                        )
+                        .to_string(),
                         Instant::now(),
                     ));
                 }
@@ -3058,9 +3307,9 @@ impl App {
         if ok_count > 0 {
             self.status_message = Some((
                 if ok_count == 1 {
-                    format!("Suspended {}", last_ok_name)
+                    fill(self.tr.suspend_done, &[&last_ok_name]).to_string()
                 } else {
-                    format!("Suspended {} processes", ok_count)
+                    fill(self.tr.suspend_done_many, &[&ok_count]).to_string()
                 },
                 Instant::now(),
             ));
@@ -3069,7 +3318,7 @@ impl App {
 
     /// Resume the process(es) captured in the Kill dialog (`SIGCONT` equivalent).
     pub fn resume_target_process(&mut self) {
-        if self.readonly_blocked("resume processes") {
+        if self.readonly_blocked(self.tr.readonly_resume) {
             return;
         }
         let DialogState::Kill { request } = &self.dialog else {
@@ -3086,10 +3335,11 @@ impl App {
                 }
                 Err(error) => {
                     self.last_error = Some((
-                        format!(
-                            "Failed to resume {} ({}): {}",
-                            target.name, target.identity.pid, error
-                        ),
+                        fill(
+                            self.tr.resume_failed,
+                            &[&target.name, &target.identity.pid, &error],
+                        )
+                        .to_string(),
                         Instant::now(),
                     ));
                 }
@@ -3098,9 +3348,9 @@ impl App {
         if ok_count > 0 {
             self.status_message = Some((
                 if ok_count == 1 {
-                    format!("Resumed {}", last_ok_name)
+                    fill(self.tr.resume_done, &[&last_ok_name]).to_string()
                 } else {
-                    format!("Resumed {} processes", ok_count)
+                    fill(self.tr.resume_done_many, &[&ok_count]).to_string()
                 },
                 Instant::now(),
             ));
@@ -3117,7 +3367,7 @@ impl App {
     }
 
     fn execute_termination(&mut self, request: TerminationRequest) {
-        if self.readonly_blocked("kill processes") {
+        if self.readonly_blocked(self.tr.readonly_kill) {
             return;
         }
         let total = request.targets().len();
@@ -3127,10 +3377,11 @@ impl App {
                 Ok(()) => killed += 1,
                 Err(error) => {
                     self.last_error = Some((
-                        format!(
-                            "Failed to terminate {} ({}): {}",
-                            target.name, target.identity.pid, error
-                        ),
+                        fill(
+                            self.tr.kill_failed,
+                            &[&target.name, &target.identity.pid, &error],
+                        )
+                        .to_string(),
                         Instant::now(),
                     ))
                 }
@@ -3138,10 +3389,7 @@ impl App {
             self.tagged_pids.remove(&target.identity);
         }
         self.status_message = Some((
-            format!(
-                "Force terminated {killed}/{total} processes ({} failed)",
-                total - killed
-            ),
+            fill(self.tr.kill_done, &[&killed, &total, &(total - killed)]).to_string(),
             Instant::now(),
         ));
     }
@@ -3153,7 +3401,7 @@ impl App {
 
     /// Set priority class for selected (or all tagged) processes
     pub fn set_priority_selected(&mut self, priority_class: WindowsPriorityClass) {
-        if self.readonly_blocked("change process priority") {
+        if self.readonly_blocked(self.tr.readonly_priority) {
             return;
         }
         let (identity, name) = match &self.dialog {
@@ -3184,21 +3432,25 @@ impl App {
         }
         if let Some((failed_id, e)) = last_err {
             self.last_error = Some((
-                format!("Failed to set priority for {}: {}", failed_id.pid, e),
+                fill(self.tr.priority_failed, &[&failed_id.pid, &e]).to_string(),
                 Instant::now(),
             ));
         } else if targets.len() == 1 {
             self.status_message = Some((
-                format!("Priority set to {} for {}", priority_class.name(), name),
+                fill(
+                    self.tr.priority_done,
+                    &[&priority_class.name(self.tr), &name],
+                )
+                .to_string(),
                 Instant::now(),
             ));
         } else {
             self.status_message = Some((
-                format!(
-                    "Priority set to {} for {} processes",
-                    priority_class.name(),
-                    ok_count
-                ),
+                fill(
+                    self.tr.priority_done_many,
+                    &[&priority_class.name(self.tr), &ok_count],
+                )
+                .to_string(),
                 Instant::now(),
             ));
         }
@@ -3206,7 +3458,7 @@ impl App {
 
     /// Toggle efficiency mode for selected process
     pub fn toggle_efficiency_mode(&mut self) {
-        if self.readonly_blocked("change process efficiency mode") {
+        if self.readonly_blocked(self.tr.readonly_efficiency) {
             return;
         }
         let (identity, name) = match &self.dialog {
@@ -3224,11 +3476,12 @@ impl App {
         let new_state = !current;
         match crate::system::set_efficiency_mode(identity, new_state) {
             Ok(_) => {
-                let state_str = if new_state { "enabled" } else { "disabled" };
-                self.status_message = Some((
-                    format!("Efficiency mode {} for {}", state_str, name),
-                    Instant::now(),
-                ));
+                let template = if new_state {
+                    self.tr.efficiency_enabled
+                } else {
+                    self.tr.efficiency_disabled
+                };
+                self.status_message = Some((fill(template, &[&name]).to_string(), Instant::now()));
                 for proc in &mut self.processes {
                     if proc.identity() == identity {
                         proc.efficiency_mode = new_state;
@@ -3238,7 +3491,7 @@ impl App {
             }
             Err(e) => {
                 self.last_error = Some((
-                    format!("Failed to set efficiency mode: {}", e),
+                    fill(self.tr.efficiency_failed, &[&e]).to_string(),
                     Instant::now(),
                 ));
             }
@@ -3247,7 +3500,7 @@ impl App {
 
     /// Toggle Windows Efficiency Mode (EcoQoS) directly on the selected or tagged processes
     pub fn toggle_selected_efficiency_mode(&mut self) {
-        if self.readonly_blocked("change process efficiency mode") {
+        if self.readonly_blocked(self.tr.readonly_efficiency) {
             return;
         }
 
@@ -3303,33 +3556,35 @@ impl App {
             }
         }
 
-        let state_str = if target_state { "enabled" } else { "disabled" };
+        let tr = self.tr;
+        let (one, many, partly) = if target_state {
+            (
+                tr.efficiency_enabled,
+                tr.efficiency_enabled_many,
+                tr.efficiency_enabled_partly,
+            )
+        } else {
+            (
+                tr.efficiency_disabled,
+                tr.efficiency_disabled_many,
+                tr.efficiency_disabled_partly,
+            )
+        };
         if failed == 0 {
-            if targets.len() == 1 {
-                self.status_message = Some((
-                    format!("Efficiency mode {} for {}", state_str, targets[0].2),
-                    Instant::now(),
-                ));
+            let message = if targets.len() == 1 {
+                fill(one, &[&targets[0].2]).to_string()
             } else {
-                self.status_message = Some((
-                    format!("Efficiency mode {} for {} processes", state_str, success),
-                    Instant::now(),
-                ));
-            }
+                fill(many, &[&success]).to_string()
+            };
+            self.status_message = Some((message, Instant::now()));
         } else if success == 0 {
             self.last_error = Some((
-                format!(
-                    "Failed to set efficiency mode: {}",
-                    last_err.unwrap_or_default()
-                ),
+                fill(tr.efficiency_failed, &[&last_err.unwrap_or_default()]).to_string(),
                 Instant::now(),
             ));
         } else {
             self.status_message = Some((
-                format!(
-                    "Efficiency mode {}: {} succeeded, {} failed",
-                    state_str, success, failed
-                ),
+                fill(partly, &[&success, &failed]).to_string(),
                 Instant::now(),
             ));
         }
@@ -3384,11 +3639,9 @@ impl App {
             let name = self
                 .selected_process()
                 .map(|p| p.name.to_string())
-                .unwrap_or_else(|| "process".to_string());
+                .unwrap_or_else(|| self.tr.location_no_process.to_string());
             self.last_error = Some((
-                format!(
-                    "Cannot open location for '{name}': path unavailable (access denied or system process)"
-                ),
+                fill(self.tr.location_unavailable, &[&name]).to_string(),
                 Instant::now(),
             ));
             return;
@@ -3425,17 +3678,17 @@ impl App {
                             cmd.arg(parent);
                         }
                         None => {
-                            self.last_error =
-                                Some((format!("Path not found on disk: {path}"), Instant::now()));
+                            self.last_error = Some((
+                                fill(self.tr.location_missing, &[&path]).to_string(),
+                                Instant::now(),
+                            ));
                             return;
                         }
                     }
                 }
                 LocalFileStat::Unknown => {
                     self.last_error = Some((
-                        format!(
-                            "Not opening {path}: not a plain path on a local disk (y copies the path)"
-                        ),
+                        fill(self.tr.location_not_local, &[&path]).to_string(),
                         Instant::now(),
                     ));
                     return;
@@ -3444,12 +3697,16 @@ impl App {
 
             match cmd.spawn() {
                 Ok(_) => {
-                    self.status_message =
-                        Some((format!("Opened in Explorer: {}", path), Instant::now()));
+                    self.status_message = Some((
+                        fill(self.tr.location_opened, &[&path]).to_string(),
+                        Instant::now(),
+                    ));
                 }
                 Err(e) => {
-                    self.last_error =
-                        Some((format!("Failed to launch Explorer: {}", e), Instant::now()));
+                    self.last_error = Some((
+                        fill(self.tr.location_failed, &[&e]).to_string(),
+                        Instant::now(),
+                    ));
                 }
             }
         }
@@ -3468,10 +3725,10 @@ impl App {
         let Some(text) = text else {
             return;
         };
-        match copy_to_clipboard(&text) {
+        match copy_to_clipboard(&text, self.tr) {
             Ok(()) => {
                 self.status_message = Some((
-                    format!("Copied path to clipboard: {}", text),
+                    fill(self.tr.copied_path, &[&text]).to_string(),
                     Instant::now(),
                 ));
             }
@@ -3487,10 +3744,12 @@ impl App {
             return;
         };
         let text = pid.to_string();
-        match copy_to_clipboard(&text) {
+        match copy_to_clipboard(&text, self.tr) {
             Ok(()) => {
-                self.status_message =
-                    Some((format!("Copied PID {} to clipboard", text), Instant::now()));
+                self.status_message = Some((
+                    fill(self.tr.copied_pid, &[&text]).to_string(),
+                    Instant::now(),
+                ));
             }
             Err(e) => {
                 self.last_error = Some((e, Instant::now()));
@@ -3713,7 +3972,7 @@ impl App {
         }
         if !self.canonical_enrichment.user {
             self.pending_user_select = true;
-            self.status_message = Some(("Loading process owners...".to_string(), Instant::now()));
+            self.status_message = Some((self.tr.owners_loading.to_string(), Instant::now()));
             return;
         }
         self.open_user_select_dialog();
@@ -3724,7 +3983,7 @@ impl App {
         if self
             .status_message
             .as_ref()
-            .is_some_and(|(message, _)| message == "Loading process owners...")
+            .is_some_and(|(message, _)| message == self.tr.owners_loading)
         {
             self.status_message = None;
         }
@@ -3771,7 +4030,7 @@ impl App {
         if self
             .status_message
             .as_ref()
-            .is_some_and(|(message, _)| message == "Loading process owners...")
+            .is_some_and(|(message, _)| message == self.tr.owners_loading)
         {
             self.status_message = None;
         }
@@ -3808,16 +4067,14 @@ impl App {
 
     /// Enter CPU affinity mode
     pub fn enter_affinity_mode(&mut self) {
-        if self.readonly_blocked("change CPU affinity") {
+        if self.readonly_blocked(self.tr.readonly_affinity) {
             return;
         }
         if let Some(proc) = self.selected_process() {
             let cpu_count = self.system_metrics.cpu.core_usage.len();
             if cpu_count > 64 {
-                self.last_error = Some((
-                    "CPU affinity editing is not supported on systems with more than 64 logical CPUs".to_string(),
-                    Instant::now(),
-                ));
+                self.last_error =
+                    Some((self.tr.affinity_too_many_cpus.to_string(), Instant::now()));
                 return;
             }
             let all_cpus = if cpu_count >= 64 {
@@ -3837,7 +4094,7 @@ impl App {
 
     /// Apply CPU affinity to the process captured when the dialog was opened.
     pub fn apply_affinity(&mut self) {
-        if self.readonly_blocked("change CPU affinity") {
+        if self.readonly_blocked(self.tr.readonly_affinity) {
             return;
         }
         let (mask, identity) = match &self.dialog {
@@ -3845,7 +4102,7 @@ impl App {
             _ => return,
         };
         if mask == 0 {
-            self.last_error = Some(("Cannot set empty affinity mask".to_string(), Instant::now()));
+            self.last_error = Some((self.tr.affinity_empty.to_string(), Instant::now()));
             return;
         }
         // Apply to all tagged processes when any are tagged (matching F9/E and
@@ -3865,15 +4122,18 @@ impl App {
             }
         }
         if let Some(e) = last_err {
-            self.last_error = Some((format!("Failed to set affinity: {}", e), Instant::now()));
+            self.last_error = Some((
+                fill(self.tr.affinity_failed, &[&e]).to_string(),
+                Instant::now(),
+            ));
         } else if targets.len() == 1 {
             self.status_message = Some((
-                format!("CPU affinity updated for PID {}", identity.pid),
+                fill(self.tr.affinity_done, &[&identity.pid]).to_string(),
                 Instant::now(),
             ));
         } else {
             self.status_message = Some((
-                format!("CPU affinity updated for {} processes", ok_count),
+                fill(self.tr.affinity_done_many, &[&ok_count]).to_string(),
                 Instant::now(),
             ));
         }
@@ -4851,10 +5111,7 @@ mod tests {
         app.canonical_enrichment = app.canonical_enrichment_requirements();
         app.update_displayed_processes();
 
-        let pids: Vec<u32> = app
-            .displayed_processes()
-            .map(|p| p.pid)
-            .collect();
+        let pids: Vec<u32> = app.displayed_processes().map(|p| p.pid).collect();
         assert_eq!(pids, vec![10, 20]);
     }
 
@@ -5473,5 +5730,86 @@ mod tests {
         let (err, _) = app.last_error.as_ref().expect("error message expected");
         assert!(err.contains("system_proc.exe"));
         assert!(err.contains("access denied or system process"));
+    }
+
+    /// An app waiting for a pack, and the download thread's end of the channel.
+    fn app_awaiting_pack(
+        refresh: bool,
+    ) -> (
+        App,
+        std::sync::mpsc::Sender<Result<&'static Strings, String>>,
+    ) {
+        let mut app = App::new(Config::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.language_download = Some(LanguageDownload {
+            language: &LANGUAGES[1],
+            refresh,
+            save: false,
+            result: Some(receiver),
+        });
+        (app, sender)
+    }
+
+    #[test]
+    fn a_finished_language_download_switches_the_ui() {
+        let (mut app, sender) = app_awaiting_pack(false);
+        assert!(!app.poll_language(|| {}), "still downloading");
+        assert!(app.is_downloading_language());
+        assert_eq!(app.language, Language::english());
+
+        let mut strings = EN;
+        strings.key_help = "帮助";
+        sender.send(Ok(Box::leak(Box::new(strings)))).unwrap();
+        assert!(app.poll_language(|| {}));
+        assert_eq!(app.language, &LANGUAGES[1]);
+        assert_eq!(app.tr.key_help, "帮助");
+        assert!(app.language_download.is_none());
+        assert_eq!(app.config.language, None, "--lang is not saved");
+    }
+
+    #[test]
+    fn a_failed_language_download_keeps_the_current_language() {
+        let (mut app, sender) = app_awaiting_pack(false);
+        sender.send(Err("offline".into())).unwrap();
+        assert!(app.poll_language(|| {}));
+        assert_eq!(app.language, Language::english());
+        let (message, _) = app.last_error.take().unwrap();
+        assert_eq!(message, "Could not download 简体中文: offline");
+        assert!(!app.poll_language(|| {}), "not retried");
+
+        // Refreshing a pack that already works fails silently.
+        let (mut app, sender) = app_awaiting_pack(true);
+        sender.send(Err("offline".into())).unwrap();
+        assert!(!app.poll_language(|| {}));
+        assert!(app.last_error.is_none());
+
+        // So does finding that the copy on disk is this version's.
+        let (mut app, sender) = app_awaiting_pack(true);
+        drop(sender);
+        assert!(!app.poll_language(|| {}));
+        assert!(app.language_download.is_none() && app.last_error.is_none());
+    }
+
+    #[test]
+    fn a_language_refresh_waits_for_the_first_frame() {
+        let (mut app, _) = app_awaiting_pack(true);
+        app.language_download.as_mut().unwrap().result = None;
+        assert!(!app.poll_language(|| {}));
+        let refresh = app.language_download.as_ref().unwrap();
+        assert!(refresh.result.is_none(), "started before the first frame");
+        assert!(!app.is_downloading_language(), "nobody waits for it");
+    }
+
+    #[test]
+    fn switching_language_translates_the_owner_loading_notice() {
+        let mut app = App::new(Config::default());
+        app.pending_user_select = true;
+        app.status_message = Some((EN.owners_loading.to_string(), Instant::now()));
+        let mut strings = EN;
+        strings.owners_loading = "正在加载";
+        app.set_language(&LANGUAGES[1], Box::leak(Box::new(strings)), false);
+        assert_eq!(app.status_message.as_ref().unwrap().0, "正在加载");
+        app.cancel_pending_user_select();
+        assert!(app.status_message.is_none());
     }
 }

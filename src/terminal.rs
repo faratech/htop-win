@@ -1468,6 +1468,8 @@ const BLANK_ROW: u8 = 2;
 /// Content key per row of the retained back buffer.
 pub(crate) struct RowMemo {
     keys: Vec<Option<u64>>,
+    /// `Frame::claimed` between frames, kept for its allocation.
+    claimed: Vec<bool>,
     /// Keyed (per-process random) SipHash: a crafted process name cannot
     /// force a collision that would leave a changed row unpainted.
     hasher: std::hash::RandomState,
@@ -1477,6 +1479,7 @@ impl RowMemo {
     fn new(height: u16) -> Self {
         Self {
             keys: vec![None; usize::from(height)],
+            claimed: Vec::new(),
             hasher: std::hash::RandomState::new(),
         }
     }
@@ -2131,21 +2134,25 @@ pub struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     pub fn new(buffer: &'a mut Buffer) -> Self {
-        let rows = usize::from(buffer.area.height);
-        Self {
-            buffer,
-            memo: None,
-            cursor_position: None,
-            background: None,
-            claimed: vec![false; rows],
-            base_finished: false,
-        }
+        Self::on(buffer, None, Vec::new())
     }
 
     fn retained(buffer: &'a mut Buffer, memo: &'a mut RowMemo) -> Self {
-        let mut frame = Self::new(buffer);
-        frame.memo = Some(memo);
-        frame
+        let claimed = std::mem::take(&mut memo.claimed);
+        Self::on(buffer, Some(memo), claimed)
+    }
+
+    fn on(buffer: &'a mut Buffer, memo: Option<&'a mut RowMemo>, mut claimed: Vec<bool>) -> Self {
+        claimed.clear();
+        claimed.resize(usize::from(buffer.area.height), false);
+        Self {
+            buffer,
+            memo,
+            cursor_position: None,
+            background: None,
+            claimed,
+            base_finished: false,
+        }
     }
 
     pub fn area(&self) -> Rect {
@@ -2273,6 +2280,7 @@ impl<'a> Frame<'a> {
                     self.buffer.clear_touched(row);
                 }
             }
+            memo.claimed = self.claimed;
         }
         self.cursor_position
     }

@@ -81,7 +81,7 @@ pub use d3dkmt::{
     set_gpu_viewport_pids,
     set_npu_process_stats_enabled,
 };
-pub use memory::{MemoryInfo, format_bytes, push_bytes};
+pub use memory::{MemoryInfo, push_bytes};
 // Part of the library API (used by tests/visual_test.rs); the binary target
 // compiles this module tree too but never references the re-export, so the
 // unused-import lint must be silenced for that target.

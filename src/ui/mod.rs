@@ -3,14 +3,16 @@ pub mod dialogs;
 mod footer;
 mod header;
 mod process_list;
+mod text_lines;
 mod text_pool;
 
 // Cross-module use (App computes collector gates from header visibility).
 pub(crate) use header::filler_plan;
 
-use crate::terminal::{Constraint, Direction, Frame, Layout, Line, Modifier, Rect, Span, Style};
+use crate::terminal::{Frame, Line, Modifier, Rect, Span, Style};
+use text_pool::{pooled_fmt, pooled_spans, recycle_span_vec};
 
-use crate::app::{App, ColumnBounds, DialogState, SortColumn};
+use crate::app::{App, DialogState};
 
 /// Draw the entire UI
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -59,15 +61,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let remaining = size.height.saturating_sub(header_height + tab_bar_height);
     let process_height = remaining.saturating_sub(footer_height);
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(header_height),
-            Constraint::Length(tab_bar_height),
-            Constraint::Length(process_height),
-            Constraint::Length(footer_height),
-        ])
-        .split(size);
+    let mut top = size.y;
+    let chunks = [header_height, tab_bar_height, process_height, footer_height].map(|height| {
+        let chunk = Rect::new(size.x, top, size.width, height.min(size.bottom() - top));
+        top += chunk.height;
+        chunk
+    });
 
     // Update UI bounds for mouse/keyboard navigation
     app.ui_bounds.header_y_start = 0;
@@ -83,14 +82,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.ui_bounds.process_list_y_end = chunks[2].y + chunks[2].height;
     app.ui_bounds.footer_y_start = chunks[3].y;
 
-    // Resolve column widths once per frame and share them between the
-    // click-region bookkeeping here and the table process_list::draw paints,
-    // so the adaptive sizing math runs once with identical inputs.
-    let column_widths =
-        process_list::adaptive_column_widths(&app.cached_visible_columns, chunks[2].width);
-    // Column bounds; process_list::draw paints its columns at these widths
-    app.ui_bounds.columns =
-        calculate_column_bounds(&app.cached_visible_columns, chunks[2], &column_widths);
+    // Click regions of the headings; process_list::draw paints at these widths.
+    process_list::place_columns(
+        &mut app.ui_bounds.columns,
+        &app.cached_visible_columns,
+        chunks[2],
+        app.tr,
+    );
 
     // Draw header (CPU bars, memory, etc.) if visible
     if app.show_header {
@@ -106,7 +104,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.set_visible_height(chunks[2].height.saturating_sub(1) as usize);
 
     // Draw process list
-    process_list::draw(frame, app, chunks[2], &column_widths);
+    process_list::draw(frame, app, chunks[2]);
 
     // Draw footer (function keys)
     footer::draw(frame, app, chunks[3]);
@@ -126,6 +124,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         DialogState::ProcessInfo { .. } => dialogs::draw_process_info(frame, app),
         DialogState::UserSelect { .. } => dialogs::draw_user_select(frame, app),
         DialogState::Environment { .. } => dialogs::draw_environment(frame, app),
+        DialogState::Language { .. } => dialogs::draw_language(frame, app),
         DialogState::ColorScheme { .. } => dialogs::draw_color_scheme(frame, app),
         DialogState::GpuSelect { .. } => dialogs::draw_gpu_select(frame, app),
         DialogState::CommandWrap { .. } => dialogs::draw_command_wrap(frame, app),
@@ -136,9 +135,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     // Keep errors visible until dismissed so long diagnostics remain readable.
-    if let Some((error, _)) = app.last_error.as_ref() {
-        let error = error.clone();
-        dialogs::draw_error(frame, app, &error);
+    if app.last_error.is_some() {
+        dialogs::draw_error(frame, app);
     }
 }
 
@@ -146,7 +144,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 fn draw_tab_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     use crate::app::{UIElement, UIRegion};
     let theme = &app.theme;
-    let mut spans: Vec<Span> = Vec::new();
+    let mut spans = pooled_spans();
     let mut x_pos = area.x + 1; // Start after leading space
 
     // Add a leading space
@@ -154,7 +152,7 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     for (i, tab) in app.screen_tabs.iter().enumerate() {
         let is_active = i == app.active_tab;
-        let label = format!("[{}]", tab.name);
+        let label = pooled_fmt(format_args!("[{}]", tab.title(app.tr)));
         // Measure in display cells, not bytes: tab names are user-editable
         // and may contain multi-byte characters, which would otherwise
         // register a click region wider than the drawn label.
@@ -192,27 +190,57 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let line = Line::from(spans);
     frame.paint_line(area, &line, Style::default().bg(theme.background));
+    recycle_span_vec(line.spans);
+}
+
+/// Append `text` to `out`, cut or space-padded to exactly `width` cells.
+/// Terminal cells, not characters: a Chinese character takes two.
+pub(crate) fn push_cells(out: &mut String, text: &str, width: usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut used = 0;
+    for cluster in text.graphemes(true) {
+        let cells = cluster.width();
+        if used + cells > width {
+            break;
+        }
+        out.push_str(cluster);
+        used += cells;
+    }
+    out.extend(std::iter::repeat_n(' ', width - used));
+}
+
+/// Append `text` to `out`, right-aligned in `width` cells (the cell-aware
+/// `{:>width$}`).
+pub(crate) fn push_cells_right(out: &mut String, text: &str, width: usize) {
+    let missing = width.saturating_sub(unicode_width::UnicodeWidthStr::width(text));
+    out.extend(std::iter::repeat_n(' ', missing));
+    out.push_str(text);
+}
+
+/// `text` space-padded to at least `width` cells (the cell-aware
+/// `{:<width$}`), written without a string of its own.
+pub(crate) fn pad_cells(text: &str, width: usize) -> impl std::fmt::Display {
+    let missing = width.saturating_sub(unicode_width::UnicodeWidthStr::width(text));
+    std::fmt::from_fn(move |f| write!(f, "{text}{:missing$}", ""))
 }
 
 /// Center a rectangle within another
+/// (`Layout::split` with a `Constraint::Percentage` on each side, without its
+/// vectors).
 pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+    let part = |total: u16, percent: u16| (u32::from(total) * u32::from(percent) / 100) as u16;
+    let height = part(r.height, percent_y);
+    if r.width == 0 || height == 0 {
+        return Rect::default();
+    }
+    Rect::new(
+        r.x + part(r.width, (100 - percent_x) / 2),
+        r.y + part(r.height, (100 - percent_y) / 2),
+        part(r.width, percent_x),
+        height,
+    )
 }
 
 /// Center a fixed-size rectangle within another
@@ -222,35 +250,32 @@ pub fn centered_rect_fixed(width: u16, height: u16, r: Rect) -> Rect {
     Rect::new(x, y, width.min(r.width), height.min(r.height))
 }
 
-/// Calculate column bounds based on visible columns and available area
-/// (Layout resolves the constraints; the process table paints at these widths)
-fn calculate_column_bounds(
-    visible_columns: &[SortColumn],
-    area: Rect,
-    constraints: &[Constraint],
-) -> Vec<ColumnBounds> {
-    if visible_columns.is_empty() {
-        return Vec::new();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::{Constraint, Direction, Layout};
+
+    #[test]
+    fn centered_rect_matches_layout_split() {
+        let middle = |direction, percent: u16, area| {
+            let side = Constraint::Percentage((100 - percent) / 2);
+            Layout::default()
+                .direction(direction)
+                .constraints([side, Constraint::Percentage(percent), side])
+                .split(area)[1]
+        };
+        for (x, y) in [(80, 80), (60, 60), (70, 80), (80, 70), (55, 100)] {
+            for width in 0..=250 {
+                for height in 0..=90 {
+                    let area = Rect::new(2, 1, width, height);
+                    let expected = middle(
+                        Direction::Horizontal,
+                        x,
+                        middle(Direction::Vertical, y, area),
+                    );
+                    assert_eq!(centered_rect(x, y, area), expected, "{x}%x{y}% of {area:?}");
+                }
+            }
+        }
     }
-
-    // Use Layout to resolve constraints to actual widths
-    // This matches how ratatui's Table internally calculates column positions.
-    // Constraints arrive pre-resolved from the caller so click regions stay
-    // aligned with the actually-rendered columns by construction.
-    let column_areas = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .spacing(1) // The process table's column spacing
-        .split(area);
-
-    // Build column bounds from the resolved layout
-    visible_columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| ColumnBounds {
-            column: Some(*col),
-            x: column_areas[i].x,
-            width: column_areas[i].width,
-        })
-        .collect()
 }

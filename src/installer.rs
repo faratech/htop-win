@@ -1127,6 +1127,16 @@ const MAX_UPDATE_BINARY_BYTES: usize = 64 * 1024 * 1024;
 /// Native HTTPS GET using WinHTTP (no PowerShell, no extra deps)
 #[cfg(windows)]
 fn native_http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    http_get(url, None, max_bytes)
+}
+
+/// HTTPS GET with an optional extra request header (`Name: value`).
+#[cfg(windows)]
+pub(crate) fn http_get(
+    url: &str,
+    header: Option<&str>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use std::ffi::c_void;
 
     unsafe {
@@ -1194,7 +1204,8 @@ fn native_http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::
         let _request_guard = HandleGuard(request);
 
         // 5. Send Request
-        if WinHttpSendRequest(request, None, None, 0, 0, 0).is_err() {
+        let header: Option<Vec<u16>> = header.map(|header| header.encode_utf16().collect());
+        if WinHttpSendRequest(request, header.as_deref(), None, 0, 0, 0).is_err() {
             return Err(format!("WinHttpSendRequest failed: {:?}", GetLastError()).into());
         }
 

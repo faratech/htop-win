@@ -43,14 +43,15 @@ htop-win is a Windows htop clone with a custom TUI library. The codebase follows
 - **`config.rs`** - Configuration struct (refresh rate, default settings)
 - **`terminal.rs`** - Custom minimal TUI library replacing ratatui (~4000 lines incl. tests). Provides: Layout, Buffer, the retained `Compositor`, Terminal, Frame, and widgets (Block, Paragraph, Table, List, Scrollbar)
 - **`numfmt.rs`** - Integer-math number formatting (byte-identical to `{:.1}`/`{:.0}`, without core::fmt's float machinery)
-- **`json.rs`** - Minimal JSON parser for config files (replaces serde_json)
+- **`json.rs`** - Minimal JSON parser for config files and language packs (replaces serde_json)
+- **`i18n/`** - UI text: `en.rs` (the built-in English table), `pack.rs` (language registry, detection, download, cache); see "UI Text and Languages"
 
 ### System Module (`system/`)
 
 - **`mod.rs`** - `SystemMetrics` struct aggregating all system data, refresh logic, Irix/Solaris CPU% scaling
 - **`cpu.rs`** - Per-core CPU usage and user/system/IRQ/DPC breakdown via `NtQuerySystemInformation(SystemProcessorPerformanceInformation)` (with `NtQuerySystemInformationEx` across all processor groups >64 cores)
 - **`d3dkmt.rs`** - GPU/NPU monitoring via D3DKMT statistics DDI, with viewport-scoped per-process queries, `D3DKMT_QUERYSTATISTICS_PROCESS` pre-filtering, verified handle caching, and 30s negative PPL caching
-- **`memory.rs`** - Memory/swap stats via Windows API, `format_bytes()` / `push_bytes()` helpers
+- **`memory.rs`** - Memory/swap stats via Windows API, `push_bytes()` formatter
 - **`cache.rs`** - Unified process/exe-status/drive-letter caching and fused single-write-lock rate updates
 - **`native.rs`** - Process enumeration and inline `SYSTEM_THREAD_INFORMATION` state derivation (`R`/`S`/`T`/`Z`) via `NtQuerySystemInformation`
 - **`process.rs`** - Process metadata & control via Windows/NT APIs:
@@ -66,6 +67,7 @@ htop-win is a Windows htop clone with a custom TUI library. The codebase follows
 - **`header.rs`** - CPU bars, memory bars, tasks/uptime display
 - **`process_list.rs`** - Process table with sorting, selection, colors; painted row by row (no `Table` widget)
 - **`text_pool.rs`** - Pooled strings for owned span text and vector recycling across lifetimes
+- **`text_lines.rs`** - `TextLines`: a dialog's styled text in reused buffers, with word wrapping
 - **`footer.rs`** - Function key bar, status line
 - **`dialogs.rs`** - Modal dialogs (help, search, filter, kill confirm, process info)
 
@@ -116,9 +118,12 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
 - `RowSpec { x, width, base, segs }` must describe everything that paints the row, since it *is* the
   cache key. `RowSeg` takes a span slice, so callers can paint from a shared buffer (see
   `process_list::paint_table_row` and `header::paint_slots`).
-- Overlays render normally with widgets. Rows they touch repaint on the next frame automatically.
-- Keep frames allocation-free: owned span text comes from `ui::text_pool` (`pooled_fmt`, then
-  `recycle_spans` after painting). Prefer fixed-size span arrays or reused buffers over a `Vec` per line.
+- Overlays may write anywhere in the buffer. Rows they touch repaint on the next frame automatically.
+  Dialogs put their text into a `TextLines` and draw it with `render_list_dialog`,
+  `render_scrollable_dialog` or `draw_box` + `paint_lines`, not with `List`/`Paragraph` (those allocate).
+- Keep frames allocation-free: owned span text and span vectors come from `ui::text_pool` (`pooled_fmt`,
+  `pooled_spans`, then `recycle_span_vec` after painting). Prefer fixed-size span arrays or reused
+  buffers over a `Vec` per line.
 
 ### Event Loop (main.rs)
 - Input first: drain crossterm with `event::poll(Duration::ZERO)`, then block on
@@ -145,6 +150,30 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
 - Read rows through `displayed(row)`, `displayed_len()`, `displayed_processes()` and `display_rows_from(start)`.
 - Sorting: `sort_entry()` builds `(key, index)` pairs during the filter pass and `sort_order()` sorts them.
   Ties keep collector order. A new sortable column needs a key in `sort_key()`; the key-sort test covers every column.
+
+### UI Text and Languages (i18n/)
+- Every string the TUI shows comes from `App::tr` (`&'static Strings`). Never write an English literal
+  in drawing code or in a status/error message: add a field to `src/i18n/en.rs`, the same key to every
+  `lang/*.json`, and update the pack's SHA-256 in `LANGUAGES` (`cargo test` fails with the new hash).
+- Whole sentences with placeholders only: `fill(tr.suspend_done, &[&name])`. Never join translated fragments.
+- Only English is in the exe. F2 -> Language downloads `lang/<tag>.json` **at the tag of the running
+  version**, accepts it only if it matches the pinned hash, and caches it in `%APPDATA%\htop-win\lang`.
+  A pack change therefore reaches users with the next release. Nothing is downloaded until a language is chosen.
+- Display names and identifiers are separate. Draw `SortColumn::label(tr)`, `ScreenTab::title(tr)` and
+  `ColorScheme::name(tr)`; config.json and `--sort` keep the English `SortColumn::name()`, `ScreenTab::name`
+  and `ColorScheme::as_str()`.
+- Not translated: process/user names, key names, units, `--sort` names, installer/benchmark/debug output,
+  and low-level error detail. `--help` is translated on a console only; a pipe gets English.
+- `col_*`, `class_*` and `cell_*` have a maximum width (`pack::max_cells`); wider ones show in English.
+  `process_list::place_columns` gives a heading longer than its values only room that is to spare.
+- Measure text in terminal cells, not `chars().count()` or `{:<n}`: use `ui::pad_cells`,
+  `ui::push_cells`, `dialogs::dialog_width`. A Chinese character takes two cells.
+- Borrow translated text (`Span::raw(tr.x)`) on the main screen; `fill` and `pad_cells` write into the
+  final string. `tests/draw_allocations.rs` fails if a warm main screen or dialog allocates in any
+  language: add new dialogs to its list.
+- Nothing but reading and parsing the pack (~0.3 ms) may happen before the first frame. Its hash is
+  checked afterwards, on the refresh thread.
+- `tests/i18n_render.rs` renders the UI in Chinese. Translator guide: `docs/translating.md`.
 
 ### Render Verification
 - `tests/retained_render.rs` is the differential gate. Retained frames must equal a from-scratch

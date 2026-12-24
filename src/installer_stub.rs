@@ -24,3 +24,11 @@ pub fn spawn_update_check() -> std::sync::mpsc::Receiver<UpdateStatus> {
     let _ = tx.send(UpdateStatus::UpToDate);
     rx
 }
+
+pub(crate) fn http_get(
+    _url: &str,
+    _header: Option<&str>,
+    _max_bytes: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Err("Downloads are only available on Windows".into())
+}

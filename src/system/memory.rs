@@ -298,14 +298,8 @@ impl MemoryInfo {
     }
 }
 
-/// Format bytes into human-readable string
-pub fn format_bytes(bytes: u64) -> String {
-    let mut text = String::new();
-    push_bytes(&mut text, bytes);
-    text
-}
-
-/// [`format_bytes`] appended to `buf` (render paths write into pooled strings).
+/// Append `bytes` in human-readable form to `buf` (render paths write into
+/// pooled strings).
 pub fn push_bytes(buf: &mut String, bytes: u64) {
     use crate::numfmt::{push_scaled_bytes, scaled_round0};
     use std::fmt::Write as _;

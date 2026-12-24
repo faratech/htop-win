@@ -16,6 +16,7 @@ use terminal::{CrosstermBackend, Terminal};
 
 use app::App;
 use config::Config;
+use htop_win::i18n::{EN, LANGUAGES, Language, Strings, fill, pack};
 
 /// Command-line arguments (parsed with lightweight lexopt)
 #[derive(Debug, Default)]
@@ -31,6 +32,7 @@ struct Args {
     max_iterations: Option<u64>,
     no_meters: bool,
     readonly: bool,
+    lang: Option<String>,
     highlight_changes: Option<u64>,
     help: bool,
     version: bool,
@@ -113,6 +115,9 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             Long("readonly") => {
                 args.readonly = true;
             }
+            Long("lang") => {
+                args.lang = Some(parser.value()?.parse()?);
+            }
             Short('H') | Long("highlight-changes") | Long("highlight") => {
                 args.highlight_changes = Some(parser.value()?.parse()?);
             }
@@ -158,37 +163,103 @@ fn parse_args() -> Result<Args, lexopt::Error> {
     Ok(args)
 }
 
-fn print_help() {
+fn print_help(tr: &Strings) {
     println!("htop-win {}", env!("CARGO_PKG_VERSION"));
-    println!("Interactive process viewer for Windows\n");
-    println!("USAGE: htop-win [OPTIONS]\n");
-    println!("OPTIONS:");
-    println!("  -d, --delay <MS>             Refresh rate in milliseconds (default: 1500)");
-    println!("  -u, --user <USER>            Show only processes owned by USER");
-    println!("  -t, --tree                   Start in tree view mode");
-    println!("  -s, --sort <COLUMN>          Sort by any column (alias: --sort-key; use -s help)");
-    println!("  -M, --no-mouse               Disable mouse support");
-    println!("  -C, --no-color               Use monochrome mode");
-    println!("  -p, --pid <PID,...>          Show only specific PIDs (comma-separated)");
-    println!("  -F, --filter <FILTER>        Initial filter pattern (supports regex)");
-    println!("  -n, --max-iterations <N>     Exit after N updates (alias: --iterations)");
-    println!("      --no-meters              Hide header meters");
-    println!("      --benchmark[=<N>]        Run N iterations (default 20) and print timing stats");
-    println!("                               (refresh 10 ms unless -d is given)");
-    println!("      --benchmark-iterations <N>  Alias with a separate iteration value");
-    println!("      --readonly               Disable process mutation operations");
-    println!("      --inefficient            Disable Efficiency Mode (run at normal priority)");
-    println!(
-        "  -H, --highlight-changes <S>  Highlight process changes (seconds; alias: --highlight)"
-    );
-    println!("      --install                Install for the current user and add it to PATH");
-    println!("      --update                 Check for updates and install if available");
-    println!("      --no-auto-update         Disable automatic background updates");
-    println!("  -f, --force                  Force install/update even if same version");
-    println!("      --gpu-debug              Print GPU/NPU adapter diagnostics and exit");
-    println!("      --cpu-debug              Print CPU / processor-group diagnostics and exit");
-    println!("  -h, --help                   Print help");
-    println!("  -V, --version                Print version");
+    println!("{}\n", tr.cli_about);
+    println!("{}\n", tr.cli_usage);
+    println!("{}", tr.cli_options);
+    for (option, text) in [
+        ("  -d, --delay <MS>", tr.cli_delay),
+        ("  -u, --user <USER>", tr.cli_user),
+        ("  -t, --tree", tr.cli_tree),
+        ("  -s, --sort <COLUMN>", tr.cli_sort),
+        ("  -M, --no-mouse", tr.cli_no_mouse),
+        ("  -C, --no-color", tr.cli_no_color),
+        ("  -p, --pid <PID,...>", tr.cli_pid),
+        ("  -F, --filter <FILTER>", tr.cli_filter),
+        ("  -n, --max-iterations <N>", tr.cli_iterations),
+        ("      --no-meters", tr.cli_no_meters),
+        ("      --benchmark[=<N>]", tr.cli_benchmark),
+        ("      --benchmark-iterations <N>", tr.cli_benchmark_alias),
+        ("      --readonly", tr.cli_readonly),
+        ("      --lang <LANGUAGE>", tr.cli_lang),
+        ("      --inefficient", tr.cli_inefficient),
+        ("  -H, --highlight-changes <S>", tr.cli_highlight),
+        ("      --install", tr.cli_install),
+        ("      --update", tr.cli_update),
+        ("      --no-auto-update", tr.cli_no_auto_update),
+        ("  -f, --force", tr.cli_force),
+        ("      --gpu-debug", tr.cli_gpu_debug),
+        ("      --cpu-debug", tr.cli_cpu_debug),
+        ("  -h, --help", tr.cli_help),
+        ("  -V, --version", tr.cli_version),
+    ] {
+        for (index, line) in text.lines().enumerate() {
+            let option = if index == 0 { option } else { "" };
+            println!("{option:<29}  {line}");
+        }
+    }
+}
+
+/// The language for `--help`: the one the UI would start in. A pack that is
+/// not on disk is not downloaded for it.
+fn help_strings(args: &Args) -> &'static Strings {
+    use std::io::IsTerminal;
+
+    // Whatever reads a pipe may not expect UTF-8.
+    if !io::stdout().is_terminal() {
+        return &EN;
+    }
+    match args.lang.as_deref().map(parse_lang) {
+        Some(Ok(Some(LangArg::File(_, strings)))) => Some(strings),
+        Some(Ok(Some(LangArg::Language(language)))) => pack::load_cached(language),
+        Some(_) => None,
+        None => config::Config::load()
+            .language
+            .and_then(|tag| Language::from_tag(&tag))
+            .and_then(pack::load_cached),
+    }
+    .unwrap_or(&EN)
+}
+
+/// What `--lang` asked for.
+enum LangArg {
+    Language(&'static Language),
+    /// A pack file given by a translator.
+    File(&'static Language, &'static Strings),
+}
+
+/// Resolve `--lang`. `Ok(None)` means the list was printed instead.
+fn parse_lang(value: &str) -> Result<Option<LangArg>, String> {
+    if value.eq_ignore_ascii_case("help") {
+        println!("Available languages:");
+        for language in LANGUAGES {
+            print!("  {:<9} {}", language.tag, language.name);
+            if language.english_name != language.name {
+                print!(" ({})", language.english_name);
+            }
+            println!();
+        }
+        println!(
+            "Windows display languages: {}",
+            pack::windows_languages().join(", ")
+        );
+        return Ok(None);
+    }
+    if value.to_ascii_lowercase().ends_with(".json") {
+        let bytes = std::fs::read(value).map_err(|e| format!("Cannot read {value}: {e}"))?;
+        let pack = pack::parse(&bytes).map_err(|e| format!("Cannot use {value}: {e}"))?;
+        // Printed before the UI opens, so it is on screen after quitting.
+        for problem in &pack.problems {
+            eprintln!("{value}: {problem}");
+        }
+        let language = Language::from_tag(&pack.tag).unwrap_or(Language::english());
+        return Ok(Some(LangArg::File(language, pack.strings)));
+    }
+    Language::from_tag(value)
+        .or_else(|| Language::for_locale(value))
+        .map(|language| Some(LangArg::Language(language)))
+        .ok_or_else(|| format!("Unknown language: {value} (use --lang help to list languages)"))
 }
 
 /// Get current process CPU time (user + kernel) on Windows
@@ -555,7 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if args.help {
-        print_help();
+        print_help(help_strings(&args));
         return Ok(());
     }
 
@@ -579,6 +650,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(col)
     } else {
         None
+    };
+
+    let cli_lang = match args.lang.as_deref().map(parse_lang) {
+        None => None,
+        Some(Ok(Some(lang))) => Some(lang),
+        Some(Ok(None)) => return Ok(()),
+        Some(Err(e)) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
     };
 
     if args.gpu_debug {
@@ -677,6 +758,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (result, bench_stats, process_count) = run_tui(
         &args,
         cli_sort,
+        cli_lang,
         update_just_applied,
         disk_config,
         config,
@@ -706,9 +788,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Run the TUI session, returning the run result together with the benchmark
 /// state and process count needed for the post-restore report (which must be
 /// delivered even when the session ends in an error).
+#[allow(clippy::too_many_arguments)]
 fn run_tui(
     args: &Args,
     cli_sort: Option<app::SortColumn>,
+    cli_lang: Option<LangArg>,
     update_just_applied: bool,
     disk_config: Config,
     config: Config,
@@ -724,6 +808,7 @@ fn run_tui(
     let result = run_tui_inner(
         args,
         cli_sort,
+        cli_lang,
         update_just_applied,
         disk_config,
         config,
@@ -741,6 +826,7 @@ fn run_tui(
 fn run_tui_inner(
     args: &Args,
     cli_sort: Option<app::SortColumn>,
+    cli_lang: Option<LangArg>,
     update_just_applied: bool,
     disk_config: Config,
     config: Config,
@@ -771,6 +857,11 @@ fn run_tui_inner(
     app.persist_config = true;
     app.set_runtime_readonly(args.readonly);
     app.update_checked = update_just_applied;
+    match cli_lang {
+        Some(LangArg::File(language, strings)) => app.set_language(language, strings, false),
+        Some(LangArg::Language(language)) => app.start_language(Some(language), &[]),
+        None => app.start_language(None, &pack::windows_languages()),
+    }
 
     // Record original persisted values for any CLI overrides so saving config
     // during the session never permanently overwrites config.json with transient flags.
@@ -1051,23 +1142,31 @@ fn run_app(
                 installer::UpdateStatus::Downloaded { version, path } => {
                     app.update_available = Some((version.clone(), path));
                     app.status_message = Some((
-                        format!("Update v{} downloaded. Restart to apply.", version),
+                        fill(app.tr.update_downloaded, &[&version]).to_string(),
                         Instant::now(),
                     ));
                 }
                 installer::UpdateStatus::UpToDate => {
                     app.status_message = Some((
-                        format!("v{} Up-to-date!", env!("CARGO_PKG_VERSION")),
+                        fill(app.tr.update_none, &[&env!("CARGO_PKG_VERSION")]).to_string(),
                         Instant::now(),
                     ));
                 }
                 installer::UpdateStatus::Failed(error) => {
-                    app.status_message =
-                        Some((format!("Update check failed: {error}"), Instant::now()));
+                    app.status_message = Some((
+                        fill(app.tr.update_failed, &[&error]).to_string(),
+                        Instant::now(),
+                    ));
                 }
             }
             needs_redraw = true;
         }
+
+        // Start a language pack download, or switch to one that arrived.
+        needs_redraw |= app.poll_language({
+            let signal = waiter.signal_handle();
+            move || signal.raise()
+        });
 
         // The collector's capacity-one slot has already discarded superseded
         // snapshots, so one non-blocking receive is always the newest state.
@@ -1161,7 +1260,9 @@ fn run_app(
 
             // Expire transient status messages even while paused (leave last_error
             // open until explicitly dismissed so scrollable error dialogs aren't cut short).
+            // "Downloading ..." stays until the download ends.
             if let Some((_, ts)) = &app.status_message
+                && !app.is_downloading_language()
                 && ts.elapsed() >= Duration::from_secs(3)
             {
                 app.status_message = None;

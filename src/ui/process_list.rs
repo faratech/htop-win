@@ -1,12 +1,16 @@
-use crate::terminal::{
-    Color, Constraint, Frame, Modifier, Rect, RowSeg, RowSpec, Span, Style, resolve_column_widths,
-};
+use crate::terminal::{Color, Frame, Modifier, Rect, RowSeg, RowSpec, Span, Style};
 
-use crate::app::{App, SortColumn};
+use crate::app::{App, ColumnBounds, SortColumn, WindowsPriorityClass};
+use crate::i18n::Strings;
 use crate::system::ProcessArch;
 use crate::ui::colors::Theme;
+use unicode_width::UnicodeWidthStr;
 
-use super::text_pool::{pooled_fmt, pooled_string, recycle_spans, recycle_vec};
+use super::text_pool::{
+    pooled_fmt, pooled_spans, pooled_string, recycle_span_vec, recycle_spans, recycle_string,
+    recycle_vec,
+};
+use super::{push_cells, push_cells_right};
 
 /// Format into a pooled String (recycled after its row is painted).
 macro_rules! pfmt {
@@ -283,16 +287,59 @@ fn get_shadow_prefix_len(path: &str) -> usize {
     0
 }
 
-/// Build adaptive column-width constraints. When the sum of natural column
-/// widths exceeds the available area, each fixed-width (non-Command) column
-/// is scaled down proportionally so every column stays visible — columns
-/// shrink instead of getting cut off at the right edge.
+/// A process state as the S column shows it.
+fn status_text(status: u8, tr: &Strings) -> &'static str {
+    match status {
+        b'R' => tr.cell_running,
+        b'S' => tr.cell_sleeping,
+        b'D' => tr.cell_disk_wait,
+        b'I' => tr.cell_idle,
+        b'Z' => tr.cell_zombie,
+        b'T' => tr.cell_stopped,
+        _ => tr.cell_unknown,
+    }
+}
+
+/// Cells taken by the widest process state.
+fn status_width(tr: &Strings) -> usize {
+    widest(b"RSDIZT?".iter().map(|&status| status_text(status, tr)))
+}
+
+/// Cells taken by the widest priority class.
+fn class_width(tr: &Strings) -> usize {
+    widest(
+        WindowsPriorityClass::all()
+            .iter()
+            .map(|class| class.short_name(tr)),
+    )
+}
+
+fn widest(texts: impl Iterator<Item = &'static str>) -> usize {
+    texts.map(UnicodeWidthStr::width).max().unwrap_or(0)
+}
+
+/// The width a column's values need.
+fn value_width(col: SortColumn, tr: &Strings) -> u16 {
+    match col {
+        SortColumn::Status => status_width(tr) as u16 + 2, // the efficiency-mode leaf
+        _ => col.width(),
+    }
+}
+
+/// Place `columns` across `area`, into the reused `bounds`. The table paints at
+/// these positions and mouse clicks are resolved against them.
 ///
-/// Resolved once per frame by `ui::draw` and shared with both the click-region
-/// bookkeeping (`ui::mod::calculate_column_bounds`) and the Table widget below,
-/// so both agree on column x/width by construction.
-pub fn adaptive_column_widths(columns: &[SortColumn], area_width: u16) -> Vec<Constraint> {
-    const COLUMN_SPACING: u16 = 1;
+/// When the sum of value widths exceeds the available area, each fixed-width
+/// (non-Command) column is scaled down proportionally so every column stays
+/// visible — columns shrink instead of getting cut off at the right edge. Room
+/// to spare goes to headings that are longer than their column's values, and
+/// what is left to the command.
+pub(super) fn place_columns(
+    bounds: &mut Vec<ColumnBounds>,
+    columns: &[SortColumn],
+    area: Rect,
+    tr: &Strings,
+) {
     /// Minimum rendered width for any non-Command column — picked so values like
     /// small PIDs (`123`) and short user names (`root`) stay legible.
     const MIN_COL_WIDTH: u16 = 3;
@@ -300,114 +347,111 @@ pub fn adaptive_column_widths(columns: &[SortColumn], area_width: u16) -> Vec<Co
     /// shrink. Command is the most important field, so keep it readable.
     const COMMAND_RESERVE: u16 = 12;
 
-    if columns.is_empty() {
-        return Vec::new();
-    }
+    bounds.clear();
+    bounds.extend(columns.iter().map(|&column| ColumnBounds {
+        column,
+        x: 0,
+        width: value_width(column, tr),
+    }));
 
     let spacing_total = COLUMN_SPACING * (columns.len().saturating_sub(1) as u16);
-    let available = area_width.saturating_sub(spacing_total);
-
-    // Natural sum of Length widths (excluding Command, which is Min/flexible).
-    let fixed_natural: u16 = columns
-        .iter()
-        .filter(|c| !matches!(c, SortColumn::Command))
-        .map(|c| c.width())
-        .sum();
-
-    let has_command = columns.iter().any(|c| matches!(c, SortColumn::Command));
-    let command_reserve: u16 = if has_command { COMMAND_RESERVE } else { 0 };
-
-    // Only shrink when fixed columns + command reserve don't fit.
-    let needs_shrink = fixed_natural + command_reserve > available;
-
-    if !needs_shrink {
-        return columns
+    let available = area.width.saturating_sub(spacing_total);
+    let is_fixed = |bound: &&mut ColumnBounds| bound.column != SortColumn::Command;
+    let fixed_sum = |bounds: &[ColumnBounds]| -> u16 {
+        bounds
             .iter()
-            .map(|col| {
-                if matches!(col, SortColumn::Command) {
-                    Constraint::Min(col.width())
-                } else {
-                    Constraint::Length(col.width())
-                }
-            })
-            .collect();
-    }
+            .filter(|bound| bound.column != SortColumn::Command)
+            .map(|bound| bound.width)
+            .sum()
+    };
+    let has_command = columns.contains(&SortColumn::Command);
+    let command_reserve = if has_command { COMMAND_RESERVE } else { 0 };
+    let fixed_natural = fixed_sum(bounds);
 
-    // Compute scaled widths and track the rounding remainder so we can
-    // redistribute it and avoid leaving a one-or-two-char sliver unused.
-    let budget = available.saturating_sub(command_reserve);
-    let mut scaled: Vec<u16> = columns
-        .iter()
-        .map(|col| {
-            if matches!(col, SortColumn::Command) {
-                0 // placeholder; Command uses Min
-            } else if fixed_natural > 0 {
-                ((col.width() as u32 * budget as u32 / fixed_natural as u32) as u16)
-                    .max(MIN_COL_WIDTH)
-            } else {
-                MIN_COL_WIDTH
-            }
-        })
-        .collect();
-
-    // Redistribute integer-division remainder: every non-Command column gets
-    // +1 until the remainder is exhausted. Prefers widening the leftmost cols.
-    let assigned_fixed: u16 = scaled
-        .iter()
-        .zip(columns.iter())
-        .filter(|(_, col)| !matches!(col, SortColumn::Command))
-        .map(|(w, _)| *w)
-        .sum();
-    if assigned_fixed > budget {
-        // On very narrow terminals, MIN_COL_WIDTH * fixed_cols can exceed budget;
-        // trim fixed columns down toward 1 so Command / trailing columns never collapse to 0.
-        let mut excess = assigned_fixed - budget;
-        while excess > 0 {
-            let mut trimmed_any = false;
-            for (w, col) in scaled.iter_mut().zip(columns.iter()).rev() {
-                if excess == 0 {
-                    break;
+    if fixed_natural + command_reserve <= available {
+        let command_width = if has_command {
+            SortColumn::Command.width()
+        } else {
+            0
+        };
+        let mut spare = available.saturating_sub(fixed_natural + command_width);
+        // One cell per column and round, so short headings are whole first.
+        let mut widened = true;
+        while std::mem::take(&mut widened) {
+            for bound in bounds.iter_mut() {
+                let heading = bound.column.label(tr).width() as u16 + 1; // the sort arrow
+                if spare > 0 && bound.width < heading {
+                    bound.width += 1;
+                    spare -= 1;
+                    widened = true;
                 }
-                if !matches!(col, SortColumn::Command) && *w > 1 {
-                    *w -= 1;
-                    excess -= 1;
-                    trimmed_any = true;
-                }
-            }
-            if !trimmed_any {
-                break;
             }
         }
     } else {
-        let mut leftover = budget - assigned_fixed;
-        for (w, col) in scaled.iter_mut().zip(columns.iter()) {
-            if leftover == 0 {
-                break;
+        let budget = available.saturating_sub(command_reserve);
+        for bound in bounds.iter_mut() {
+            if bound.column == SortColumn::Command {
+                bound.width = COMMAND_RESERVE;
+                continue;
             }
-            if !matches!(col, SortColumn::Command) {
-                *w += 1;
-                leftover -= 1;
+            let scaled = u32::from(bound.width) * u32::from(budget) / u32::from(fixed_natural);
+            // Half a state, or one without its leaf, says too little.
+            let min = match bound.column {
+                SortColumn::Status => bound.width,
+                _ => MIN_COL_WIDTH,
+            };
+            bound.width = (scaled as u16).max(min);
+        }
+        // Redistribute the integer-division remainder: every non-Command column
+        // gets +1 until it is exhausted, leftmost first.
+        let assigned = fixed_sum(bounds);
+        for bound in bounds
+            .iter_mut()
+            .filter(is_fixed)
+            .take(usize::from(budget.saturating_sub(assigned)))
+        {
+            bound.width += 1;
+        }
+        // On very narrow terminals, MIN_COL_WIDTH * fixed_cols can exceed budget;
+        // trim fixed columns down toward 1 so Command / trailing columns never collapse to 0.
+        let mut excess = assigned.saturating_sub(budget);
+        while excess > 0 {
+            let before = excess;
+            for bound in bounds.iter_mut().filter(is_fixed).rev() {
+                if excess > 0 && bound.width > 1 {
+                    bound.width -= 1;
+                    excess -= 1;
+                }
+            }
+            if excess == before {
+                break;
             }
         }
     }
 
-    columns
+    // Left to right, nothing past the right edge. Command also takes what the
+    // others leave; without it the last column does.
+    let mut remaining = available;
+    for bound in bounds.iter_mut() {
+        bound.width = bound.width.min(remaining);
+        remaining -= bound.width;
+    }
+    let flexible = columns
         .iter()
-        .zip(scaled.iter())
-        .map(|(col, &w)| {
-            if matches!(col, SortColumn::Command) {
-                Constraint::Min(COMMAND_RESERVE)
-            } else {
-                Constraint::Length(w)
-            }
-        })
-        .collect()
+        .position(|column| *column == SortColumn::Command)
+        .or(columns.len().checked_sub(1));
+    if let Some(index) = flexible {
+        bounds[index].width += remaining;
+    }
+    let mut x = area.x;
+    for bound in bounds {
+        bound.x = x;
+        x = x.saturating_add(bound.width).saturating_add(COLUMN_SPACING);
+    }
 }
 
-/// Draw the process table. Column widths are resolved once per frame by the
-/// caller (`ui::draw`) and shared with the click-region bookkeeping there, so
-/// the adaptive sizing math runs once instead of twice with identical inputs.
-pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Constraint]) {
+/// Draw the process table at the column positions [`place_columns`] resolved.
+pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
     let theme = &app.theme;
 
     // Use cached visible columns (updated when config changes)
@@ -431,21 +475,14 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    // Reuse the widths Layout::split already resolved for this frame's click
-    // regions (ui::draw -> app.ui_bounds.columns) so paint and hit-testing
-    // cannot drift apart; otherwise resolve the constraints `ui::draw` passed.
     let mut widths = ROW_WIDTHS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     widths.clear();
-    if app.ui_bounds.columns.len() == visible_columns.len() {
-        widths.extend(app.ui_bounds.columns.iter().map(|b| b.width));
-    } else {
-        widths = resolve_column_widths(column_widths, COLUMN_SPACING, area.width);
-    }
+    widths.extend(app.ui_bounds.columns.iter().map(|b| b.width));
 
     // Each row's spans go into one buffer (cell boundaries in `cell_ends`)
     // and the row is painted as soon as it is built, so rows need no Row,
     // Cell or Line of their own: the buffers are reused across rows and frames.
-    let mut spans: Vec<Span<'a>> = Vec::with_capacity(visible_columns.len() * 2 + 8);
+    let mut spans: Vec<Span<'a>> = pooled_spans();
     let mut cell_ends = ROW_CELL_ENDS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     cell_ends.clear();
     let mut segs = ROW_SEGS.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -467,10 +504,10 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         };
         if is_sorted {
             active_col = Some((col_idx, active_header_style));
-            spans.push(Span::styled(col.name(), active_header_style));
+            spans.push(Span::styled(col.label(app.tr), active_header_style));
             spans.push(Span::styled(indicator, active_header_style));
         } else {
-            spans.push(Span::raw(col.name()));
+            spans.push(Span::raw(col.label(app.tr)));
             spans.push(Span::raw(indicator));
         }
         cell_ends.push(spans.len());
@@ -491,6 +528,8 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
 
     // Cache current time for start_time formatting (avoid syscall per process)
     let now_secs = app.now_unix_secs();
+    let status_cells = status_width(app.tr);
+    let class_cells = class_width(app.tr);
 
     // Cell strings come from the string pool (`text_pool`) and go back to it
     // once their row is painted.
@@ -731,7 +770,6 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                 ),
                 SortColumn::PriorityClass => {
                     // Display Windows priority class name with color coding
-                    use crate::app::WindowsPriorityClass;
                     let priority_class = WindowsPriorityClass::from_base_priority(proc.priority);
                     let color = if is_selected {
                         theme.selection_fg
@@ -746,7 +784,9 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                             _ => theme.process_shadow,
                         }
                     };
-                    (fmt!("{:>6}", priority_class.short_name()), color)
+                    let mut class = pooled_string();
+                    push_cells_right(&mut class, priority_class.short_name(app.tr), class_cells);
+                    (class, color)
                 }
                 SortColumn::Threads => {
                     // htop: If nlwp == 1, use PROCESS_SHADOW (dimmed)
@@ -796,13 +836,16 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                     return;
                 }
                 SortColumn::Status => {
-                    // Show status char + leaf emoji for efficiency mode
+                    // Show the state + leaf emoji for efficiency mode,
+                    // e.g. "R🌿" for Running+Efficiency.
                     // htop: Running processes are green and bold
-                    let status_str = if proc.efficiency_mode {
-                        fmt!("{}🌿", proc.status_char()) // e.g., "R🌿" for Running+Efficiency
-                    } else {
-                        fmt!("{}  ", proc.status_char())
-                    };
+                    let mut status_str = pooled_string();
+                    push_cells(
+                        &mut status_str,
+                        status_text(proc.status, app.tr),
+                        status_cells,
+                    );
+                    status_str.push_str(if proc.efficiency_mode { "🌿" } else { "  " });
                     (
                         status_str,
                         if is_selected {
@@ -850,8 +893,12 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
                 }
                 SortColumn::StartTime => {
                     let time_str = format_start_time(u64::from(proc.start_time), now_secs);
+                    let padded = fmt!("{:>7}", time_str);
+                    if let std::borrow::Cow::Owned(time_str) = time_str {
+                        recycle_string(time_str);
+                    }
                     (
-                        fmt!("{:>7}", time_str),
+                        padded,
                         if is_selected {
                             theme.selection_fg
                         } else {
@@ -1127,6 +1174,7 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect, column_widths: &[Co
         y = y.saturating_add(1);
     }
 
+    recycle_span_vec(spans);
     ROW_WIDTHS.with(|c| *c.borrow_mut() = widths);
     ROW_CELL_ENDS.with(|c| *c.borrow_mut() = cell_ends);
     ROW_SEGS.with(|c| *c.borrow_mut() = segs);
@@ -1431,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_terminal_adaptive_column_widths_preserves_command() {
+    fn narrow_terminal_column_widths_preserve_command() {
         let cols = [
             SortColumn::Pid,
             SortColumn::User,
@@ -1447,16 +1495,12 @@ mod tests {
             SortColumn::Time,
             SortColumn::Command,
         ];
-        let constraints = adaptive_column_widths(&cols, 50);
-        let rects = crate::terminal::Layout::default()
-            .direction(crate::terminal::Direction::Horizontal)
-            .spacing(COLUMN_SPACING)
-            .constraints(constraints)
-            .split(Rect::new(0, 0, 50, 1));
+        let mut bounds = Vec::new();
+        place_columns(&mut bounds, &cols, Rect::new(0, 0, 50, 1), &crate::i18n::EN);
+        let command = bounds.last().unwrap();
         assert!(
-            rects.last().unwrap().width >= 12,
-            "Command column must retain readable width on narrow terminals, got {:?}",
-            rects.last()
+            command.width >= 12 && command.x + command.width == 50,
+            "Command column must retain readable width on narrow terminals, got {command:?}",
         );
     }
 }

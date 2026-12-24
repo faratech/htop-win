@@ -1,6 +1,7 @@
 //! Color scheme system for htop-win
 //! Provides 8 different color themes matching htop exactly
 
+use crate::i18n::Strings;
 use crate::terminal::Color;
 
 /// Available color schemes (matching htop exactly)
@@ -64,16 +65,16 @@ impl ColorScheme {
     }
 
     /// Get the display name of the color scheme
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self, tr: &Strings) -> &'static str {
         match self {
-            ColorScheme::Default => "Default",
-            ColorScheme::Monochrome => "Monochrome",
-            ColorScheme::BlackOnWhite => "Black on White",
-            ColorScheme::LightTerminal => "Light Terminal",
-            ColorScheme::Midnight => "Midnight",
-            ColorScheme::Blacknight => "Blacknight",
-            ColorScheme::BrokenGray => "Broken Gray",
-            ColorScheme::Nord => "Nord",
+            ColorScheme::Default => tr.scheme_default,
+            ColorScheme::Monochrome => tr.scheme_monochrome,
+            ColorScheme::BlackOnWhite => tr.scheme_black_on_white,
+            ColorScheme::LightTerminal => tr.scheme_light_terminal,
+            ColorScheme::Midnight => tr.scheme_midnight,
+            ColorScheme::Blacknight => tr.scheme_blacknight,
+            ColorScheme::BrokenGray => tr.scheme_broken_gray,
+            ColorScheme::Nord => tr.scheme_nord,
         }
     }
 
