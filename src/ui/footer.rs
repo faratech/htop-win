@@ -1,7 +1,7 @@
 use crate::terminal::{Frame, Line, Modifier, Rect, Span, Style};
 
 use super::push_cells;
-use super::text_pool::{pooled_fmt, pooled_spans, pooled_str, pooled_string, recycle_span_vec};
+use super::text_pool::{pooled_fmt, pooled_spans, pooled_string, recycle_span_vec};
 use crate::app::{App, DialogState, FocusRegion};
 use crate::i18n::fill;
 
@@ -232,7 +232,7 @@ fn get_function_keys_with_num(app: &App) -> [KeySlot; 10] {
     }
 }
 
-fn build_status_line(app: &App) -> Vec<Span<'static>> {
+fn build_status_line(app: &App) -> Vec<Span<'_>> {
     use std::time::Duration;
 
     let mut spans = pooled_spans();
@@ -243,12 +243,12 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     if let Some((ref error, time)) = app.last_error
         && time.elapsed() < Duration::from_secs(5)
     {
-        spans.push(Span::styled(
-            pooled_fmt(format_args!("{} ", fill(tr.status_error, &[error]))),
-            Style::default()
-                .fg(theme.failed_read)
-                .add_modifier(Modifier::BOLD),
-        ));
+        let style = Style::default()
+            .fg(theme.failed_read)
+            .add_modifier(Modifier::BOLD);
+        // Borrowed, not filled in: a message can be long.
+        let (before, after) = tr.status_error.split_once("{0}").unwrap_or_default();
+        spans.extend([before, error, after, " "].map(|text| Span::styled(text, style)));
         return spans; // Error takes precedence
     }
 
@@ -256,12 +256,10 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
     if let Some((ref msg, time)) = app.status_message
         && time.elapsed() < Duration::from_secs(3)
     {
-        spans.push(Span::styled(
-            pooled_fmt(format_args!("{} ", msg)),
-            Style::default()
-                .fg(theme.meter_value_ok)
-                .add_modifier(Modifier::BOLD),
-        ));
+        let style = Style::default()
+            .fg(theme.meter_value_ok)
+            .add_modifier(Modifier::BOLD);
+        spans.extend([msg, " "].map(|text| Span::styled(text, style)));
         return spans; // Status message takes precedence
     }
 
@@ -331,7 +329,7 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
             Style::default().fg(theme.label),
         ));
         spans.push(Span::styled(
-            pooled_str(&app.filter_string),
+            app.filter_string.as_str(),
             Style::default().fg(theme.text),
         ));
         spans.push(Span::raw("  "));
@@ -344,7 +342,7 @@ fn build_status_line(app: &App) -> Vec<Span<'static>> {
             Style::default().fg(theme.label),
         ));
         spans.push(Span::styled(
-            pooled_str(&app.search_string),
+            app.search_string.as_str(),
             Style::default().fg(theme.text),
         ));
         spans.push(Span::raw("  "));

@@ -51,7 +51,7 @@ htop-win is a Windows htop clone with a custom TUI library. The codebase follows
 - **`mod.rs`** - `SystemMetrics` struct aggregating all system data, refresh logic, Irix/Solaris CPU% scaling
 - **`cpu.rs`** - Per-core CPU usage and user/system/IRQ/DPC breakdown via `NtQuerySystemInformation(SystemProcessorPerformanceInformation)` (with `NtQuerySystemInformationEx` across all processor groups >64 cores)
 - **`d3dkmt.rs`** - GPU/NPU monitoring via D3DKMT statistics DDI, with viewport-scoped per-process queries, `D3DKMT_QUERYSTATISTICS_PROCESS` pre-filtering, verified handle caching, and 30s negative PPL caching
-- **`memory.rs`** - Memory/swap stats via Windows API, `format_bytes()` / `push_bytes()` helpers
+- **`memory.rs`** - Memory/swap stats via Windows API, `push_bytes()` formatter
 - **`cache.rs`** - Unified process/exe-status/drive-letter caching and fused single-write-lock rate updates
 - **`native.rs`** - Process enumeration and inline `SYSTEM_THREAD_INFORMATION` state derivation (`R`/`S`/`T`/`Z`) via `NtQuerySystemInformation`
 - **`process.rs`** - Process metadata & control via Windows/NT APIs:
@@ -67,6 +67,7 @@ htop-win is a Windows htop clone with a custom TUI library. The codebase follows
 - **`header.rs`** - CPU bars, memory bars, tasks/uptime display
 - **`process_list.rs`** - Process table with sorting, selection, colors; painted row by row (no `Table` widget)
 - **`text_pool.rs`** - Pooled strings for owned span text and vector recycling across lifetimes
+- **`text_lines.rs`** - `TextLines`: a dialog's styled text in reused buffers, with word wrapping
 - **`footer.rs`** - Function key bar, status line
 - **`dialogs.rs`** - Modal dialogs (help, search, filter, kill confirm, process info)
 
@@ -117,7 +118,9 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
 - `RowSpec { x, width, base, segs }` must describe everything that paints the row, since it *is* the
   cache key. `RowSeg` takes a span slice, so callers can paint from a shared buffer (see
   `process_list::paint_table_row` and `header::paint_slots`).
-- Overlays render normally with widgets. Rows they touch repaint on the next frame automatically.
+- Overlays may write anywhere in the buffer. Rows they touch repaint on the next frame automatically.
+  Dialogs put their text into a `TextLines` and draw it with `render_list_dialog`,
+  `render_scrollable_dialog` or `draw_box` + `paint_lines`, not with `List`/`Paragraph` (those allocate).
 - Keep frames allocation-free: owned span text and span vectors come from `ui::text_pool` (`pooled_fmt`,
   `pooled_spans`, then `recycle_span_vec` after painting). Prefer fixed-size span arrays or reused
   buffers over a `Vec` per line.
@@ -165,8 +168,9 @@ then `frame.finish_base()`. Everything drawn after that (dialogs, error banner) 
   `process_list::place_columns` gives a heading longer than its values only room that is to spare.
 - Measure text in terminal cells, not `chars().count()` or `{:<n}`: use `ui::pad_cells`,
   `ui::push_cells`, `dialogs::dialog_width`. A Chinese character takes two cells.
-- Borrow translated text (`Span::raw(tr.x)`), never copy it; `fill` and `pad_cells` write into the
-  final string. `tests/draw_allocations.rs` fails if a steady main screen allocates in any language.
+- Borrow translated text (`Span::raw(tr.x)`) on the main screen; `fill` and `pad_cells` write into the
+  final string. `tests/draw_allocations.rs` fails if a warm main screen or dialog allocates in any
+  language: add new dialogs to its list.
 - Nothing but reading and parsing the pack (~0.3 ms) may happen before the first frame. Its hash is
   checked afterwards, on the refresh thread.
 - `tests/i18n_render.rs` renders the UI in Chinese. Translator guide: `docs/translating.md`.

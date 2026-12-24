@@ -1500,7 +1500,7 @@ impl ProcessInfo {
     }
 
     /// Format CPU time as HH:MM:SS or MM:SS.ms
-    pub fn format_cpu_time(&self) -> String {
+    pub fn format_cpu_time(&self) -> impl std::fmt::Display {
         // cpu_time is 100 ns ticks: 10_000_000 ticks = 1 s, 100_000 = 1 cs.
         let secs = self.cpu_time / 10_000_000;
         let hours = secs / 3600;
@@ -1508,11 +1508,13 @@ impl ProcessInfo {
         let secs = secs % 60;
         let centis = (self.cpu_time % 10_000_000) / 100_000;
 
-        if hours > 0 {
-            format!("{:02}:{:02}:{:02}", hours, mins, secs)
-        } else {
-            format!("{:02}:{:02}.{:02}", mins, secs, centis)
-        }
+        std::fmt::from_fn(move |f| {
+            if hours > 0 {
+                write!(f, "{hours:02}:{mins:02}:{secs:02}")
+            } else {
+                write!(f, "{mins:02}:{secs:02}.{centis:02}")
+            }
+        })
     }
 
     /// Update existing ProcessInfo from raw SystemProcess (avoids reallocation)

@@ -398,7 +398,7 @@ fn tenths_text(value: f32, width: usize, suffix: &str) -> String {
     text
 }
 
-/// A pooled string holding `prefix`, `bytes` as `format_bytes` shows them,
+/// A pooled string holding `prefix`, `bytes` as `push_bytes` shows them,
 /// then `suffix`.
 fn bytes_text(prefix: &str, bytes: u64, suffix: &str) -> String {
     let mut text = pooled_str(prefix);
@@ -407,7 +407,7 @@ fn bytes_text(prefix: &str, bytes: u64, suffix: &str) -> String {
     text
 }
 
-/// A pooled string holding `used/total` as `format_bytes` shows them.
+/// A pooled string holding `used/total` as `push_bytes` shows them.
 fn used_total_text(used: u64, total: u64) -> String {
     let mut text = bytes_text("", used, "/");
     push_bytes(&mut text, total);

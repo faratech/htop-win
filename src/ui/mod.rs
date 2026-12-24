@@ -3,12 +3,13 @@ pub mod dialogs;
 mod footer;
 mod header;
 mod process_list;
+mod text_lines;
 mod text_pool;
 
 // Cross-module use (App computes collector gates from header visibility).
 pub(crate) use header::filler_plan;
 
-use crate::terminal::{Constraint, Direction, Frame, Layout, Line, Modifier, Rect, Span, Style};
+use crate::terminal::{Frame, Line, Modifier, Rect, Span, Style};
 use text_pool::{pooled_fmt, pooled_spans, recycle_span_vec};
 
 use crate::app::{App, DialogState};
@@ -134,9 +135,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     // Keep errors visible until dismissed so long diagnostics remain readable.
-    if let Some((error, _)) = app.last_error.as_ref() {
-        let error = error.clone();
-        dialogs::draw_error(frame, app, &error);
+    if app.last_error.is_some() {
+        dialogs::draw_error(frame, app);
     }
 }
 
@@ -227,24 +227,20 @@ pub(crate) fn pad_cells(text: &str, width: usize) -> impl std::fmt::Display {
 }
 
 /// Center a rectangle within another
+/// (`Layout::split` with a `Constraint::Percentage` on each side, without its
+/// vectors).
 pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+    let part = |total: u16, percent: u16| (u32::from(total) * u32::from(percent) / 100) as u16;
+    let height = part(r.height, percent_y);
+    if r.width == 0 || height == 0 {
+        return Rect::default();
+    }
+    Rect::new(
+        r.x + part(r.width, (100 - percent_x) / 2),
+        r.y + part(r.height, (100 - percent_y) / 2),
+        part(r.width, percent_x),
+        height,
+    )
 }
 
 /// Center a fixed-size rectangle within another
@@ -252,4 +248,34 @@ pub fn centered_rect_fixed(width: u16, height: u16, r: Rect) -> Rect {
     let x = r.x + (r.width.saturating_sub(width)) / 2;
     let y = r.y + (r.height.saturating_sub(height)) / 2;
     Rect::new(x, y, width.min(r.width), height.min(r.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::{Constraint, Direction, Layout};
+
+    #[test]
+    fn centered_rect_matches_layout_split() {
+        let middle = |direction, percent: u16, area| {
+            let side = Constraint::Percentage((100 - percent) / 2);
+            Layout::default()
+                .direction(direction)
+                .constraints([side, Constraint::Percentage(percent), side])
+                .split(area)[1]
+        };
+        for (x, y) in [(80, 80), (60, 60), (70, 80), (80, 70), (55, 100)] {
+            for width in 0..=250 {
+                for height in 0..=90 {
+                    let area = Rect::new(2, 1, width, height);
+                    let expected = middle(
+                        Direction::Horizontal,
+                        x,
+                        middle(Direction::Vertical, y, area),
+                    );
+                    assert_eq!(centered_rect(x, y, area), expected, "{x}%x{y}% of {area:?}");
+                }
+            }
+        }
+    }
 }

@@ -7,7 +7,8 @@ use crate::ui::colors::Theme;
 use unicode_width::UnicodeWidthStr;
 
 use super::text_pool::{
-    pooled_fmt, pooled_spans, pooled_string, recycle_span_vec, recycle_spans, recycle_vec,
+    pooled_fmt, pooled_spans, pooled_string, recycle_span_vec, recycle_spans, recycle_string,
+    recycle_vec,
 };
 use super::{push_cells, push_cells_right};
 
@@ -892,8 +893,12 @@ pub fn draw<'a>(frame: &mut Frame, app: &'a App, area: Rect) {
                 }
                 SortColumn::StartTime => {
                     let time_str = format_start_time(u64::from(proc.start_time), now_secs);
+                    let padded = fmt!("{:>7}", time_str);
+                    if let std::borrow::Cow::Owned(time_str) = time_str {
+                        recycle_string(time_str);
+                    }
                     (
-                        fmt!("{:>7}", time_str),
+                        padded,
                         if is_selected {
                             theme.selection_fg
                         } else {

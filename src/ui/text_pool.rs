@@ -47,20 +47,35 @@ const MAX_POOL_LEN: usize = 256;
 /// Drop unusually large strings instead of pinning their heap allocation forever.
 const MAX_POOLED_STRING_CAP: usize = 512;
 
-/// Hand painted spans' owned strings back to the pool and empty the vector.
-pub(super) fn recycle_spans(spans: &mut Vec<Span<'_>>) {
+/// Hand a string back to the pool.
+pub(super) fn recycle_string(mut text: String) {
     STRING_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
-        for span in spans.drain(..) {
-            if let Cow::Owned(mut text) = span.content
-                && pool.len() < MAX_POOL_LEN
-                && text.capacity() <= MAX_POOLED_STRING_CAP
-            {
-                text.clear();
-                pool.push(text);
-            }
+        if pool.len() < MAX_POOL_LEN && text.capacity() <= MAX_POOLED_STRING_CAP {
+            text.clear();
+            pool.push(text);
         }
     });
+}
+
+/// What `push` appends to a string, for use as a format argument.
+pub(super) fn pooled_display(push: impl Fn(&mut String)) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        let mut text = pooled_string();
+        push(&mut text);
+        let written = f.write_str(&text);
+        recycle_string(text);
+        written
+    })
+}
+
+/// Hand painted spans' owned strings back to the pool and empty the vector.
+pub(super) fn recycle_spans(spans: &mut Vec<Span<'_>>) {
+    for span in spans.drain(..) {
+        if let Cow::Owned(text) = span.content {
+            recycle_string(text);
+        }
+    }
 }
 
 /// Pop an empty span vector from the pool (or start a fresh one).
