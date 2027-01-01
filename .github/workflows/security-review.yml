@@ -1,0 +1,34 @@
+name: Security review
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+# A newer push to a PR replaces the running review. Pushes to main are never cancelled.
+concurrency:
+  group: security-review-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read           # to confirm a merged PR was really reviewed
+      pull-requests: write
+      issues: write           # private repositories: push findings become an issue
+      security-events: write  # public repositories: push findings become code scanning alerts
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: faratech/glm-security-review@ebe56abde440db7136fa893b490ae1daaaf806f5
+        with:
+          zai-api-key: ${{ secrets.ZAI_API_KEY }}
